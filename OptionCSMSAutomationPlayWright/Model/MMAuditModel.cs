@@ -32,6 +32,7 @@
     {
         public string Report911 { get; set; } = string.Empty;
         public string Report901 { get; set; } = string.Empty;
+        public string Report901LastDay { get; set; } = string.Empty;
         public string Report904 { get; set; } = string.Empty;
         public string Report902 { get; set; } = string.Empty;
         public string Report905 { get; set; } = string.Empty;
@@ -49,6 +50,8 @@
     public class ReportData
     {
         public string ReportValue { get; set; } = string.Empty;
+        /// <summary>Report 901 only: New/Processing amount restricted to the last day (Friday to Sunday on a Monday).</summary>
+        public string LastDayValue { get; set; } = "0";
         public string ComparedResult { get; set; } = string.Empty;
     }
 

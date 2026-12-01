@@ -16,6 +16,7 @@ using OpenQA.Selenium;
 using CsvHelper;
 using OpenQA.Selenium.BiDi.Modules.BrowsingContext;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using OptionCSMSAutomationPlayWright.Support;
 
 namespace OptionCSMSAutomationPlayWright.SISPages
@@ -2107,6 +2108,54 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     totalValue = amount.ToString();
                 }
                 reportData.ReportValue = totalValue;
+
+                // Report 901 only: filter the report itself to the last day (Friday to Sunday on a Monday) and total
+                // the New/Processing rows. Used for the Service Fee only; the value above stays as it is.
+                if (ReportId == 901)
+                {
+                    var (lastDayStart, lastDayEnd) = AgingReportPage.GetServiceFeeDateRange(DateTime.Today);
+                    await SetDateInputValueAsync(TransStartDateFilter, lastDayStart, "901 last-day start");
+                    var endFilter = TransEndDateFilter.First;
+                    if (await TransEndDateFilter.CountAsync() > 0
+                        && await endFilter.IsVisibleAsync()
+                        && await endFilter.IsEnabledAsync()
+                        && await endFilter.GetAttributeAsync("readonly") == null)
+                        await SetDateInputValueAsync(TransEndDateFilter, lastDayEnd, "901 last-day end");
+                    else
+                        await auditWriter.WriteLineAsync("Report 901 has no editable end date; last-day Service Fee amount may include later dates.");
+
+                    await BtnFilter.ClickAsync(new() { Timeout = PlaywrightTimeoutPolicy.ActionTimeoutMs });
+                    await WaitForLoadingOverlayToDisappearAsync();
+
+                    // A last-day filter with no matching rows may not render the table at all: treat that as 0.
+                    decimal lastDayAmount = 0;
+                    bool tableShown = false;
+                    try
+                    {
+                        await Table.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 30000 });
+                        tableShown = true;
+                    }
+                    catch (TimeoutException)
+                    {
+                        await auditWriter.WriteLineAsync("Report 901 last-day filter returned no table (no rows); last-day amount = 0.");
+                    }
+                    if (tableShown && await RecordLength.CountAsync() > 0 && await RecordLength.IsVisibleAsync())
+                        await RecordLength.SelectOptionAsync("-1");
+
+                    foreach (var row in tableShown ? await _page.QuerySelectorAllAsync("//table//tbody/tr") : new List<IElementHandle>())
+                    {
+                        var statusCell = await row.QuerySelectorAsync("td:nth-of-type(9)");
+                        var amountCell = await row.QuerySelectorAsync("td:nth-of-type(4)");
+                        if (statusCell == null || amountCell == null) continue;
+                        string status = (await statusCell.InnerTextAsync()).Trim();
+                        if (status != "New" && status != "Processing") continue;
+                        string text = (await amountCell.InnerTextAsync()).Replace("$", "").Replace(",", "").Trim();
+                        if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var v)) lastDayAmount += v;
+                    }
+                    reportData.LastDayValue = lastDayAmount.ToString(CultureInfo.InvariantCulture);
+                    await auditWriter.WriteLineAsync(
+                        $"eCheck (901) New/Processing amount for {lastDayStart:MM/dd/yyyy} - {lastDayEnd:MM/dd/yyyy} (Service Fee base): {lastDayAmount}");
+                }
             }
             //Verify whetehr transaction amount is equal or not equal compared to Report 902 or 905
             else
@@ -2164,6 +2213,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         {
                             case 901:
                                 objReport.Report901 = reportData.ReportValue;
+                                objReport.Report901LastDay = reportData.LastDayValue;
                                 await writer.WriteLineAsync($"eCheck Transaction Detail (901) Report Value in New/Processing Status: {reportData.ReportValue}");
                                 break;
                             case 904:
@@ -2258,7 +2308,11 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 workSheet.Cells[$"H{lastRow}"].Value = ConvertToDecimal(ledgerPayments?.TotalPayment ?? "0");
                 workSheet.Cells[$"I{lastRow}"].Value = ConvertToDecimal(objReport?.Report904 ?? "0");
                 workSheet.Cells[$"J{lastRow}"].Value = ConvertToDecimal(objReport?.Report901 ?? "0");
-                workSheet.Cells[$"K{lastRow}"].Value = Math.Round(ConvertToDecimal(objReport?.Report901 ?? "0") * 1.5m / 100, 2);
+                // Service Fee = 1.5% of the last day's New/Processing eCheck amount (901; Friday to Sunday on a Monday)
+                // + $1 setup fee for each eCheck / Credit Card account created in the last day.
+                workSheet.Cells[$"K{lastRow}"].Value = Math.Round(
+                    ConvertToDecimal(objReport?.Report901LastDay ?? "0") * 1.5m / 100
+                    + (ConvertToInt(objReport?.CreditCardCount ?? "0") + ConvertToInt(objReport?.ECheckCount ?? "0")) * 1.00m, 2);
                 workSheet.Cells[$"L{lastRow}"].Value = ConvertToDecimal(objReport?.Report905 ?? "0");
                 workSheet.Cells[$"M{lastRow}"].Value = ConvertToDecimal(objReport?.Report902 ?? "0");
                 workSheet.Cells[$"N{lastRow}"].Value = ConvertToDecimal(objReport?.Report911 ?? "0");
