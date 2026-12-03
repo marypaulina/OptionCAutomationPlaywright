@@ -482,7 +482,17 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             {             
                 // Wait for the admin dashboard section to be visible
                 var dashboardLocator = _page.Locator("//*[@id='sec-slider']/div");
-                await dashboardLocator.WaitForAsync(new() { State = WaitForSelectorState.Visible });
+                try
+                {
+                    await dashboardLocator.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 90000 });
+                }
+                catch (TimeoutException)
+                {
+                    // Not responding the first time: do not keep waiting; reload the page and try once more.
+                    Console.WriteLine("Admin dashboard did not load in 90 s; reloading the page.");
+                    await _page.ReloadAsync(new() { Timeout = PlaywrightTimeoutPolicy.NavigationTimeoutMs });
+                    await dashboardLocator.WaitForAsync(new() { State = WaitForSelectorState.Visible });
+                }
 
                 // Check if the admin dashboard element is enabled
                 bool isDashboardEnabled = await AdminDashboard.IsEnabledAsync();
@@ -826,10 +836,29 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     }
                 }
 
-                var rangeResult = await RunReport911RangeAsync(
-                    startDate,
-                    endDate,
-                    hasEditableEndDateFilter);
+                total += await GetReport911RangeAmountAsync(
+                    auditWriter, startDate, endDate, hasEditableEndDateFilter, rangeDescription);
+            }
+
+            await auditWriter.WriteLineAsync(
+                $"Report 911 combined total: {total.ToString("C2", CultureInfo.GetCultureInfo("en-US"))}");
+            await auditWriter.FlushAsync();
+
+            return total;
+        }
+
+        // Total of one Report 911 date range. If the site cannot return the range (the query hangs or the dates will
+        // not stay set), split the range in two halves and add the halves, down to about a month.
+        private async Task<decimal> GetReport911RangeAmountAsync(
+            StreamWriter auditWriter,
+            DateTime startDate,
+            DateTime endDate,
+            bool hasEditableEndDateFilter,
+            string rangeDescription)
+        {
+            try
+            {
+                var rangeResult = await RunReport911RangeAsync(startDate, endDate, hasEditableEndDateFilter);
                 if (rangeResult.Amount == null && !rangeResult.NoRows)
                 {
                     await auditWriter.WriteLineAsync(
@@ -837,10 +866,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         $"{endDate:MM/dd/yyyy}; retrying once on a fresh report page.");
                     await auditWriter.FlushAsync();
                     await OpenFreshReportPageAsync(911);
-                    rangeResult = await RunReport911RangeAsync(
-                        startDate,
-                        endDate,
-                        hasEditableEndDateFilter);
+                    rangeResult = await RunReport911RangeAsync(startDate, endDate, hasEditableEndDateFilter);
                 }
 
                 if (rangeResult.Amount == null)
@@ -857,23 +883,39 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         $"Report 911 {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}" +
                         $"{rangeDescription}: $0.00 (no rows)");
                     await auditWriter.FlushAsync();
-                    continue;
+                    return 0m;
                 }
 
                 var rangeAmount = rangeResult.Amount.Value;
-                total += rangeAmount;
                 await auditWriter.WriteLineAsync(
                     $"Report 911 {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}" +
                     $"{rangeDescription}: " +
                     rangeAmount.ToString("C2", CultureInfo.GetCultureInfo("en-US")));
                 await auditWriter.FlushAsync();
+                return rangeAmount;
             }
+            catch (Exception ex) when (
+                (ex is TimeoutException || ex is InvalidOperationException || ex is PlaywrightException)
+                && !ex.Message.Contains("has been closed")
+                && hasEditableEndDateFilter
+                && (endDate - startDate).TotalDays > 31)
+            {
+                var mid = startDate.AddDays(((endDate - startDate).Days) / 2);
+                await auditWriter.WriteLineAsync(
+                    $"Report 911 {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy} could not be loaded " +
+                    $"({ex.Message.Split('\n')[0]}); splitting into {startDate:MM/dd/yyyy} - {mid:MM/dd/yyyy} and " +
+                    $"{mid.AddDays(1):MM/dd/yyyy} - {endDate:MM/dd/yyyy}.");
+                await auditWriter.FlushAsync();
+                DateLog($"911 {startDate:MM/dd/yyyy}-{endDate:MM/dd/yyyy} failed ({ex.Message.Split('\n')[0]}); splitting at {mid:MM/dd/yyyy}");
 
-            await auditWriter.WriteLineAsync(
-                $"Report 911 combined total: {total.ToString("C2", CultureInfo.GetCultureInfo("en-US"))}");
-            await auditWriter.FlushAsync();
-
-            return total;
+                await OpenFreshReportPageAsync(911);
+                decimal first = await GetReport911RangeAmountAsync(
+                    auditWriter, startDate, mid, hasEditableEndDateFilter, rangeDescription);
+                await OpenFreshReportPageAsync(911);
+                decimal second = await GetReport911RangeAmountAsync(
+                    auditWriter, mid.AddDays(1), endDate, hasEditableEndDateFilter, rangeDescription);
+                return first + second;
+            }
         }
 
         // Report 0911 can be slow or occasionally not return a result. If the result (or total) doesn't
@@ -900,44 +942,171 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     Console.WriteLine(
                         $"Report 911 {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}: not loaded (run {run}): {ex.Message.Split('\n')[0]}; clicking Run Report again.");
                     try { await WaitForLoadingOverlayToDisappearAsync(timeout: 15000); } catch { }
+                    // The page may be stuck loading a heavy query: open a fresh 911 report page before retrying.
+                    try { await OpenFreshReportPageAsync(911); }
+                    catch (Exception reopenEx) { Console.WriteLine($"Could not reopen Report 911: {reopenEx.Message.Split('\n')[0]}"); }
                 }
             }
             return last!;
         }
 
 
+        // Last resort: set the date through the page's jQuery datepicker (and fire its events).
+        private static async Task SetPickerDateAsync(ILocator field, DateTime date)
+        {
+            await field.EvaluateAsync(
+                @"(input, value) => {
+                    const parts = value.split('/').map(Number);
+                    const d = new Date(parts[2], parts[0] - 1, parts[1]);
+                    const jq = window.jQuery;
+                    if (jq && jq.fn && typeof jq.fn.datepicker === 'function') jq(input).datepicker('setDate', d);
+                    if (input.value !== value) input.value = value;
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                    input.dispatchEvent(new Event('change', { bubbles: true }));
+                }",
+                date.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
+        }
+
+        // Step-by-step date diagnostics (readable while the run is still going).
+        private static void DateLog(string message)
+        {
+            try
+            {
+                File.AppendAllText(
+                    Path.Combine(Path.GetTempPath(), "mm_dates.log"),
+                    $"{DateTime.Now:HH:mm:ss} {message}{Environment.NewLine}");
+            }
+            catch { }
+        }
+
+        private static async Task TypeReport911DateAsync(ILocator field, DateTime date)
+        {
+            await field.ClickAsync();
+            await field.PressAsync("Control+A");
+            await field.PressAsync("Backspace");
+#pragma warning disable CS0612
+            await field.TypeAsync(date.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
+#pragma warning restore CS0612
+            await field.PressAsync("Tab");
+        }
+
         private async Task<Report911RangeResult> RunReport911AttemptAsync(
             DateTime startDate,
             DateTime endDate,
             bool hasEditableEndDateFilter)
         {
-            await TransStartDateFilter.WaitForAsync(new() { State = WaitForSelectorState.Visible });
-            await Btn911Filter.WaitForAsync(new() { State = WaitForSelectorState.Visible });
-            await SetReportDateFilterAsync(TransStartDateFilter, startDate, "start");
-            if (hasEditableEndDateFilter)
-                await SetReportDateFilterAsync(TransEndDateFilter, endDate, "end");
+            // Do not wait long for a page that is not responding: after 60 s the caller reopens a fresh report page.
+            await TransStartDateFilter.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+            await Btn911Filter.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+            // Tick Show Staff first: changing the page's other controls after the dates are set can reset the dates.
+            await EnsureShowStaffCheckedAsync();
+            // Always set the dates in the order that works by hand, without waiting for the page to finish loading:
+            // 1) click Start Date -> previous year (e.g. 01/01/2019), 2) select the End Date (e.g. 12/31/2020),
+            // 3) click Start Date again -> the real start date (01/01/2020). A failure here is not fatal: the check
+            // loop below repairs it.
+            try
+            {
+                if (startDate == new DateTime(2020, 1, 1))
+                {
+                    // First range only (Start Date 01/01/2020): the End Date does not load unless done in this order.
+                    await TypeReport911DateAsync(TransStartDateFilter, startDate.AddYears(-1));
+                    if (hasEditableEndDateFilter)
+                        await TypeReport911DateAsync(TransEndDateFilter.First, endDate);
+                    await TypeReport911DateAsync(TransStartDateFilter, startDate);
+                }
+                else
+                {
+                    // Later ranges: normal entry; the check loop below repairs a missing date if needed.
+                    await TypeReport911DateAsync(TransStartDateFilter, startDate);
+                    if (hasEditableEndDateFilter)
+                        await TypeReport911DateAsync(TransEndDateFilter.First, endDate);
+                }
+            }
+            catch (PlaywrightException ex)
+            {
+                DateLog($"911 {startDate:MM/dd/yyyy}-{endDate:MM/dd/yyyy} date sequence error: {ex.Message.Split('\n')[0]}");
+            }
+
+            // The date picker sometimes blanks a date (the End Date came back empty, so the query ran from 2020 to
+            // today and hung). Re-read both fields and, if one is wrong, repair it until both hold.
+            const int MaxDateAttempts = 5;
+            for (int attempt = 1; attempt <= MaxDateAttempts; attempt++)
+            {
+                string startValue = await TransStartDateFilter.InputValueAsync();
+                string endValue = hasEditableEndDateFilter ? await TransEndDateFilter.First.InputValueAsync() : string.Empty;
+                bool startOk = IsDateValue(startDate, startValue);
+                bool endOk = !hasEditableEndDateFilter || IsDateValue(endDate, endValue);
+                DateLog($"911 {startDate:MM/dd/yyyy}-{endDate:MM/dd/yyyy} attempt {attempt}: start='{startValue}' end='{endValue}' editableEnd={hasEditableEndDateFilter} startOk={startOk} endOk={endOk}");
+                if (startOk && endOk)
+                    break;
+                Console.WriteLine(
+                    $"Report 911 dates not set (attempt {attempt}): start='{startValue}' (want {startDate:MM/dd/yyyy}), " +
+                    $"end='{endValue}' (want {endDate:MM/dd/yyyy}).");
+                if (attempt == MaxDateAttempts)
+                    throw new TimeoutException(
+                        $"Report 911: the {(startOk ? "End" : "Start")} Date could not be set for " +
+                        $"{startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}.");
+                if (!endOk || !startOk)
+                {
+                    // End Date did not load with this Start Date: move the Start Date back a year (e.g. 01/01/2019),
+                    // then select the real Start Date again so the End Date gets loaded, then set the End Date.
+                    // Order matters: 1) Start Date -> previous year, 2) select the End Date of the range,
+                    // 3) Start Date -> the real start date.
+                    await TypeReport911DateAsync(TransStartDateFilter, startDate.AddYears(-1));
+                    await _page.WaitForTimeoutAsync(300);
+                    if (hasEditableEndDateFilter) await TypeReport911DateAsync(TransEndDateFilter.First, endDate);
+                    if (hasEditableEndDateFilter && attempt >= 3 && !IsDateValue(endDate, await TransEndDateFilter.First.InputValueAsync()))
+                        await SetPickerDateAsync(TransEndDateFilter.First, endDate);
+                    await TypeReport911DateAsync(TransStartDateFilter, startDate);
+                    await _page.WaitForTimeoutAsync(300);
+                }
+                else
+                {
+                    await TypeReport911DateAsync(TransStartDateFilter, startDate);
+                }
+                await _page.WaitForTimeoutAsync(300);
+            }
 
             if (!await Btn911Filter.IsEnabledAsync())
                 throw new InvalidOperationException("Report 911 Run Report button is disabled.");
 
-            await EnsureShowStaffCheckedAsync();
+            // Last check right before the click: never run the query with a blank/wrong date (it hangs on big schools).
+            if (!IsDateValue(startDate, await TransStartDateFilter.InputValueAsync())
+                || (hasEditableEndDateFilter && !IsDateValue(endDate, await TransEndDateFilter.First.InputValueAsync())))
+                throw new TimeoutException(
+                    $"Report 911: dates changed before Run Report for {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}.");
+
             var reportWait = System.Diagnostics.Stopwatch.StartNew();
             try
             {
+                DateLog($"911 {startDate:MM/dd/yyyy}-{endDate:MM/dd/yyyy} clicking Run Report: start='{await TransStartDateFilter.InputValueAsync()}' end='{(hasEditableEndDateFilter ? await TransEndDateFilter.First.InputValueAsync() : "-")}'");
+                await _page.EvaluateAsync("() => { window.__report911Marker = true; }");
                 await Btn911Filter.ClickAsync(new() { NoWaitAfter = true });
+                // Do not sit on a hung query for minutes: give up after 120 s so the retry reopens a fresh report page.
                 var navigationTimeout = Math.Max(
                     1,
-                    MaximumUiWaitTimeoutMs - (int)reportWait.ElapsedMilliseconds);
-                await _page.WaitForLoadStateAsync(
-                    LoadState.DOMContentLoaded,
-                    new() { Timeout = navigationTimeout });
+                    Math.Min(120000, MaximumUiWaitTimeoutMs) - (int)reportWait.ElapsedMilliseconds);
+                // Wait until the Run Report click has really reloaded the page (the marker set above is gone).
+                // DOMContentLoaded alone can return at once for the OLD page, whose table would then be read as the
+                // new range's result.
+                await _page.WaitForFunctionAsync(
+                    "() => window.__report911Marker !== true",
+                    null,
+                    new() { Timeout = navigationTimeout, PollingInterval = 250 });
             }
             catch (TimeoutException ex)
             {
-                throw new TimeoutException(
-                    $"Report 911 navigation did not reach DOMContentLoaded within " +
-                    $"{MaximumUiWaitTimeoutMs}ms for {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}.",
-                    ex);
+                // The page can show the finished result while the browser tab is still "loading" (spinner in the tab).
+                // That is fine only if the page really was reloaded by this Run Report click (the marker set before the
+                // click is gone); otherwise the table on screen is the PREVIOUS range's result and must not be read.
+                bool reloaded;
+                try { reloaded = await _page.EvaluateAsync<bool>("() => window.__report911Marker !== true"); }
+                catch (PlaywrightException) { reloaded = false; }
+                if (!reloaded)
+                    throw new TimeoutException(
+                        $"Report 911 did not respond within 45s for {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}.", ex);
+                Console.WriteLine(
+                    $"Report 911 {startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}: page still loading after 120 s; result page is shown.");
             }
 
             var hasNoData = false;
@@ -945,19 +1114,20 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             {
                 var remainingTimeout = Math.Max(
                     1,
-                    MaximumUiWaitTimeoutMs - (int)reportWait.ElapsedMilliseconds);
+                    180000 - (int)reportWait.ElapsedMilliseconds);
                 await WaitForLoadingOverlayToDisappearAsync(
                     timeout: remainingTimeout,
                     readyLocator: Table911);
 
                 remainingTimeout = Math.Max(
                     1,
-                    MaximumUiWaitTimeoutMs - (int)reportWait.ElapsedMilliseconds);
+                    180000 - (int)reportWait.ElapsedMilliseconds);
                 await WaitForLocatorWithFallbackAsync(Table911, timeout: remainingTimeout);
             }
             catch (TimeoutException ex)
             {
                 var pageText = await _page.Locator("body").InnerTextAsync();
+                DateLog($"911 {startDate:MM/dd/yyyy}-{endDate:MM/dd/yyyy} NO RESULT after {reportWait.Elapsed.TotalSeconds:0}s; url={_page.Url}; body: {pageText.Replace('\n', ' ').Replace('\r', ' ')[..Math.Min(300, pageText.Length)]}");
                 if (!IsReport911NoDataMessage(pageText))
                 {
                     throw new TimeoutException(
@@ -989,7 +1159,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 try
                 {
                     await Report911Total.First.WaitForAsync(
-                        new() { State = WaitForSelectorState.Attached, Timeout = 20000 });
+                        new() { State = WaitForSelectorState.Attached, Timeout = 60000 });
                 }
                 catch (TimeoutException)
                 {
@@ -1413,6 +1583,10 @@ namespace OptionCSMSAutomationPlayWright.SISPages
 
         // Opens Account History in Report 0907 and counts accounts activated in the last 24 hours (school time).
         // Expects the Report 0907 page to be the current page, already run once with the Show boxes ticked.
+        // Set by CountActivatedLast24HoursAsync: CC / eCheck accounts created in the last 24 hours (school time).
+        private int _ccCreatedLast24;
+        private int _eCheckCreatedLast24;
+
         private async Task<int> CountActivatedLast24HoursAsync()
         {
                 LogToFile("Checking Account History - Accounts Activated in Last 24 Hours", true);
@@ -1493,6 +1667,38 @@ namespace OptionCSMSAutomationPlayWright.SISPages
 
                 LogToFile($"Total Account History records: {historyRowCount}");
 
+                // Accounts CREATED in the last 24 hours (eCheck / Credit Card) from the same Account History grid,
+                // using its date created column. These get the $1 setup fee in the Service Fee Amount column.
+                _ccCreatedLast24 = 0;
+                _eCheckCreatedLast24 = 0;
+                int createdParsed = 0;
+                DateTime newestCreated = DateTime.MinValue;
+                var historyHeaders = await _page.Locator(
+                    "//table[@id='tblParentAccountSetup']/thead/tr/th").AllInnerTextsAsync();
+                int createdCol = -1;
+                for (int h = 0; h < historyHeaders.Count; h++)
+                {
+                    if (historyHeaders[h].Contains("creat", StringComparison.OrdinalIgnoreCase))
+                    {
+                        createdCol = h;
+                        break;
+                    }
+                }
+                int typeCol = -1;
+                for (int h = 0; h < historyHeaders.Count; h++)
+                {
+                    if (historyHeaders[h].Contains("type", StringComparison.OrdinalIgnoreCase))
+                    {
+                        typeCol = h;
+                        break;
+                    }
+                }
+                if (historyRowCount > 0 && (createdCol < 0 || typeCol < 0))
+                    throw new InvalidOperationException(
+                        "Account History grid: date created / account type column not found. Columns: "
+                        + string.Join(" | ", historyHeaders));
+                LogToFile($"Account History columns - created: '{(createdCol >= 0 ? historyHeaders[createdCol] : "-")}', type: '{(typeCol >= 0 ? historyHeaders[typeCol] : "-")}'.");
+
                 // Read Activated On date from the 9th column
                 for (int i = 0; i < historyRowCount; i++)
                 {
@@ -1502,6 +1708,34 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     if (await row.Locator("td.dataTables_empty").CountAsync() > 0)
                     {
                         continue;
+                    }
+
+                    // Created in the last 24 hours? (same school-time window as the activations below)
+                    string accountType = (await row.Locator("td").Nth(typeCol).InnerTextAsync()).Trim();
+                    bool isCc = accountType.Equals("Credit Card", StringComparison.OrdinalIgnoreCase);
+                    bool isEcheck = accountType.Equals("eCheck", StringComparison.OrdinalIgnoreCase);
+                    if (isCc || isEcheck)
+                    {
+                        var createdCell = row.Locator("td").Nth(createdCol);
+                        string createdSort = (await createdCell.GetAttributeAsync("data-sort") ?? string.Empty).Trim();
+                        string createdText = (await createdCell.InnerTextAsync()).Trim();
+                        bool parsed = DateTime.TryParseExact(createdSort, "yyyyMMdd hh:mm:ss tt", CultureInfo.InvariantCulture,
+                                DateTimeStyles.None, out DateTime createdOn)
+                             || DateTime.TryParse(createdText, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out createdOn);
+                        if (parsed)
+                        {
+                            createdParsed++;
+                            if (createdOn > newestCreated) newestCreated = createdOn;
+                        }
+                        else
+                        {
+                            LogToFile($"Unable to parse Created On date: sort='{createdSort}' text='{createdText}'");
+                        }
+                        if (parsed && createdOn >= last24Hours && createdOn <= currentTime)
+                        {
+                            if (isCc) _ccCreatedLast24++;
+                            else _eCheckCreatedLast24++;
+                        }
                     }
 
                     var activatedCell = row.Locator("td").Nth(8);
@@ -1539,6 +1773,9 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                             $"Unable to parse Activated On date: {activatedDateText}");
                     }
                 }
+                LogToFile(
+                    $"Created On: parsed {createdParsed} date(s); newest created {(createdParsed > 0 ? newestCreated.ToString("MM/dd/yyyy hh:mm:ss tt", CultureInfo.InvariantCulture) : "n/a")}; " +
+                    $"created in last 24 hrs - CC: {_ccCreatedLast24}, eCheck: {_eCheckCreatedLast24}.");
                 LogToFile(
                     $"Total Accounts Activated in the Last 24 Hours: {activatedCount}");
                 return activatedCount;
@@ -1649,7 +1886,6 @@ namespace OptionCSMSAutomationPlayWright.SISPages
 
                 long creditCardCount = 0;
                 long eCheckCount = 0;
-
                 if (totalAccountsCreated > 0)
                 {
                     var rows = await _page.Locator(
@@ -1688,10 +1924,15 @@ namespace OptionCSMSAutomationPlayWright.SISPages
 
                 int activatedCount = await CountActivatedLast24HoursAsync();
                 objreport.AcctsActivatedLast24Hours = activatedCount.ToString();
+                objreport.CreditCardCountLastDay = _ccCreatedLast24.ToString();
+                objreport.ECheckCountLastDay = _eCheckCreatedLast24.ToString();
 
                 // Write result to log file
                 await using (StreamWriter writer = new StreamWriter(path, true))
                 {
+                    await writer.WriteLineAsync(
+                        $"CC Accounts Created (Last 24 hrs, setup fee): {_ccCreatedLast24}\r\n" +
+                        $"eCheck Accounts Created (Last 24 hrs, setup fee): {_eCheckCreatedLast24}");
                     await writer.WriteLineAsync(
                         $"Accts Activated (Last 24 hrs): {objreport.AcctsActivatedLast24Hours}");
 
@@ -2113,46 +2354,115 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 // the New/Processing rows. Used for the Service Fee only; the value above stays as it is.
                 if (ReportId == 901)
                 {
-                    var (lastDayStart, lastDayEnd) = AgingReportPage.GetServiceFeeDateRange(DateTime.Today);
-                    await SetDateInputValueAsync(TransStartDateFilter, lastDayStart, "901 last-day start");
+                    var (lastDayStart, lastDayEnd) = AgingReportPage.GetServiceFeeDateRange(AgingReportPage.GetIndianToday());
+                    // The date picker keeps its own value: filling the input only changes the text, and the page then
+                    // blanks the Start Date when Filter is clicked ("No data available"). Type the dates key by key
+                    // (like the all-time pass does) so the picker registers them.
+                    static async Task TypeDateAsync(ILocator field, DateTime date)
+                    {
+                        await field.ClickAsync();
+                        await field.PressAsync("Control+A");
+                        await field.PressAsync("Backspace");
+#pragma warning disable CS0612
+                        await field.TypeAsync(date.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
+#pragma warning restore CS0612
+                        await field.PressAsync("Tab");
+                    }
+
                     var endFilter = TransEndDateFilter.First;
-                    if (await TransEndDateFilter.CountAsync() > 0
+                    bool endEditable = await TransEndDateFilter.CountAsync() > 0
                         && await endFilter.IsVisibleAsync()
                         && await endFilter.IsEnabledAsync()
-                        && await endFilter.GetAttributeAsync("readonly") == null)
-                        await SetDateInputValueAsync(TransEndDateFilter, lastDayEnd, "901 last-day end");
+                        && await endFilter.GetAttributeAsync("readonly") == null;
+
+                    // The picker rejects a start date that equals the end date (it blanks the Start Date), so ask for a
+                    // slightly wider range (the day before / the day after) and keep only the rows whose Transaction
+                    // Date is inside the real last-day window below.
+                    DateTime wideStart = lastDayStart.AddDays(-1);
+                    DateTime wideEnd = lastDayEnd.AddDays(1);
+                    await TypeDateAsync(TransStartDateFilter, wideStart);
+                    if (endEditable)
+                        await TypeDateAsync(endFilter, wideEnd);
                     else
                         await auditWriter.WriteLineAsync("Report 901 has no editable end date; last-day Service Fee amount may include later dates.");
+
+                    // Typing the end date can disturb the start date: make sure both still hold their values.
+                    // If a date is wrong, repair it in this order: Start Date -> previous year, End Date, Start Date -> real
+                    // value (the same order that works by hand); last resort is the page's own datepicker API.
+                    for (int attempt = 1; attempt <= 5; attempt++)
+                    {
+                        string startValue = await TransStartDateFilter.InputValueAsync();
+                        string endValue = endEditable ? await endFilter.InputValueAsync() : string.Empty;
+                        bool startOk = IsDateValue(wideStart, startValue);
+                        bool endOk = !endEditable || IsDateValue(wideEnd, endValue);
+                        if (startOk && endOk)
+                            break;
+                        Console.WriteLine(
+                            $"Report 901 dates not set (attempt {attempt}): start='{startValue}' (want {wideStart:MM/dd/yyyy}), " +
+                            $"end='{endValue}' (want {wideEnd:MM/dd/yyyy}).");
+                        if (attempt == 5)
+                            throw new InvalidOperationException("Report 901: the Start Date for the last-day filter could not be set.");
+                        await TypeDateAsync(TransStartDateFilter, wideStart.AddYears(-1));
+                        await _page.WaitForTimeoutAsync(300);
+                        if (endEditable)
+                        {
+                            await TypeDateAsync(endFilter, wideEnd);
+                            if (attempt >= 3 && !IsDateValue(wideEnd, await endFilter.InputValueAsync()))
+                                await SetPickerDateAsync(endFilter, wideEnd);
+                        }
+                        await TypeDateAsync(TransStartDateFilter, wideStart);
+                        if (attempt >= 3 && !IsDateValue(wideStart, await TransStartDateFilter.InputValueAsync()))
+                            await SetPickerDateAsync(TransStartDateFilter, wideStart);
+                        await _page.WaitForTimeoutAsync(300);
+                    }
 
                     await BtnFilter.ClickAsync(new() { Timeout = PlaywrightTimeoutPolicy.ActionTimeoutMs });
                     await WaitForLoadingOverlayToDisappearAsync();
 
                     // A last-day filter with no matching rows may not render the table at all: treat that as 0.
                     decimal lastDayAmount = 0;
+                    decimal lastDayFee = 0;   // 1.5% per transaction, rounded per transaction (as the Acutis report does)
                     bool tableShown = false;
                     try
                     {
-                        await Table.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 30000 });
+                        // Wait for a real data row (not the "No data available" placeholder cell).
+                        await _page.Locator("//table//tbody/tr/td[not(contains(@class,'dataTables_empty'))]").First
+                            .WaitForAsync(new() { State = WaitForSelectorState.Attached, Timeout = 30000 });
                         tableShown = true;
                     }
                     catch (TimeoutException)
                     {
-                        await auditWriter.WriteLineAsync("Report 901 last-day filter returned no table (no rows); last-day amount = 0.");
+                        await auditWriter.WriteLineAsync("Report 901 last-day filter returned no rows; last-day amount = 0.");
                     }
                     if (tableShown && await RecordLength.CountAsync() > 0 && await RecordLength.IsVisibleAsync())
                         await RecordLength.SelectOptionAsync("-1");
 
+                    int scanned = 0, inWindow = 0;
                     foreach (var row in tableShown ? await _page.QuerySelectorAllAsync("//table//tbody/tr") : new List<IElementHandle>())
                     {
+                        var dateCell = await row.QuerySelectorAsync("td:nth-of-type(3)");   // Transaction Date
                         var statusCell = await row.QuerySelectorAsync("td:nth-of-type(9)");
                         var amountCell = await row.QuerySelectorAsync("td:nth-of-type(4)");
-                        if (statusCell == null || amountCell == null) continue;
+                        if (dateCell == null || statusCell == null || amountCell == null) continue;
+                        scanned++;
                         string status = (await statusCell.InnerTextAsync()).Trim();
+                        string dateText = (await dateCell.InnerTextAsync()).Trim();
+                        await auditWriter.WriteLineAsync(
+                            $"  901 row: {dateText} | {(await amountCell.InnerTextAsync()).Trim()} | {status}");
                         if (status != "New" && status != "Processing") continue;
+                        if (!DateTime.TryParse(dateText, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out var txnDate)
+                            || txnDate.Date < lastDayStart.Date || txnDate.Date > lastDayEnd.Date) continue;
                         string text = (await amountCell.InnerTextAsync()).Replace("$", "").Replace(",", "").Trim();
-                        if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var v)) lastDayAmount += v;
+                        if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var v))
+                        {
+                            lastDayAmount += v;
+                            lastDayFee += Math.Round(v * 0.015m, 2, MidpointRounding.AwayFromZero);
+                            inWindow++;
+                        }
                     }
+                    await auditWriter.WriteLineAsync($"Report 901 last-day scan: {scanned} row(s) read, {inWindow} New/Processing in {lastDayStart:MM/dd/yyyy} - {lastDayEnd:MM/dd/yyyy}.");
                     reportData.LastDayValue = lastDayAmount.ToString(CultureInfo.InvariantCulture);
+                    reportData.LastDayFee = lastDayFee.ToString(CultureInfo.InvariantCulture);
                     await auditWriter.WriteLineAsync(
                         $"eCheck (901) New/Processing amount for {lastDayStart:MM/dd/yyyy} - {lastDayEnd:MM/dd/yyyy} (Service Fee base): {lastDayAmount}");
                 }
@@ -2214,6 +2524,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                             case 901:
                                 objReport.Report901 = reportData.ReportValue;
                                 objReport.Report901LastDay = reportData.LastDayValue;
+                                objReport.Report901LastDayFee = reportData.LastDayFee;
                                 await writer.WriteLineAsync($"eCheck Transaction Detail (901) Report Value in New/Processing Status: {reportData.ReportValue}");
                                 break;
                             case 904:
@@ -2311,8 +2622,8 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 // Service Fee = 1.5% of the last day's New/Processing eCheck amount (901; Friday to Sunday on a Monday)
                 // + $1 setup fee for each eCheck / Credit Card account created in the last day.
                 workSheet.Cells[$"K{lastRow}"].Value = Math.Round(
-                    ConvertToDecimal(objReport?.Report901LastDay ?? "0") * 1.5m / 100
-                    + (ConvertToInt(objReport?.CreditCardCount ?? "0") + ConvertToInt(objReport?.ECheckCount ?? "0")) * 1.00m, 2);
+                    ConvertToDecimal(objReport?.Report901LastDayFee ?? "0")
+                    + (ConvertToInt(objReport?.CreditCardCountLastDay ?? "0") + ConvertToInt(objReport?.ECheckCountLastDay ?? "0")) * 1.00m, 2);
                 workSheet.Cells[$"L{lastRow}"].Value = ConvertToDecimal(objReport?.Report905 ?? "0");
                 workSheet.Cells[$"M{lastRow}"].Value = ConvertToDecimal(objReport?.Report902 ?? "0");
                 workSheet.Cells[$"N{lastRow}"].Value = ConvertToDecimal(objReport?.Report911 ?? "0");

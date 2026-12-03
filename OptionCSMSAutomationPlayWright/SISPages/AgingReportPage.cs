@@ -200,10 +200,20 @@ namespace OptionCSMSAutomationPlayWright.SISPages
         }
 
         /// <summary>Yesterday, or Friday to Sunday of the previous week when run on a Monday.</summary>
+        // Monday: Friday to Sunday. Any other day: yesterday only (relative to the 'today' passed in).
         public static (DateTime Start, DateTime End) GetServiceFeeDateRange(DateTime today)
             => today.DayOfWeek == DayOfWeek.Monday
                 ? (today.AddDays(-3), today.AddDays(-1))
                 : (today.AddDays(-1), today.AddDays(-1));
+
+        // Today's date in Indian time (IST), used only for the column K service fee calculation.
+        public static DateTime GetIndianToday()
+        {
+            TimeZoneInfo ist;
+            try { ist = TimeZoneInfo.FindSystemTimeZoneById("India Standard Time"); }
+            catch (TimeZoneNotFoundException) { ist = TimeZoneInfo.FindSystemTimeZoneById("Asia/Kolkata"); }
+            return TimeZoneInfo.ConvertTime(DateTime.UtcNow, ist).Date;
+        }
 
         public async Task FilterServiceFeeReportAsync()
         {
@@ -211,100 +221,54 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             await SetDatePickerAsync("#txtStartDate", _serviceFeeStart);
             await SetDatePickerAsync("#txtEndDate", _serviceFeeEnd);
 
-            await _page.Locator("input[value='Run Report']").ClickAsync();
-            await _page.Locator("text=/Showing \\d+ to \\d+ of/").First.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 180000 });
+            // The results sometimes never appear after one click (the grid stays empty), so click Run Report again
+            // if "Showing x to y of n" has not shown within 60 s. Up to 4 attempts.
+            for (int attempt = 1; ; attempt++)
+            {
+                await _page.Locator("input[value='Run Report']").ClickAsync();
+                try
+                {
+                    await _page.Locator("text=/Showing \\d+ to \\d+ of/").First.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+                    break;
+                }
+                catch (TimeoutException) when (attempt < 4)
+                {
+                    Console.WriteLine($"Service Fee Report did not load (attempt {attempt}); clicking Run Report again.");
+                }
+            }
             await Task.Delay(2000);
             Console.WriteLine($"Service Fee Report run for {_serviceFeeStart:MM/dd/yyyy} to {_serviceFeeEnd:MM/dd/yyyy}.");
-            await SyncServiceFeeIntoAuditSheetAsync();
+            await LogServiceFeeBySchoolAsync();
         }
 
-        // ------------------------------------------------------------------------------------------------
-        // Service Fee Amount (column K of the audit sheet) = sum of the report's Amount per School ID
-        // ------------------------------------------------------------------------------------------------
-
-        private const string AuditSheetName = "2026-2027";
-        private const int ServiceFeeColumn = 11; // K
-
-        private sealed class ServiceFeeGrid
+        // Read-only: prints the Service Fee Report's Amount per School ID so it can be compared with column K.
+        private async Task LogServiceFeeBySchoolAsync()
         {
-            public List<string> Headers { get; set; } = new();
-            public List<List<string>> Rows { get; set; } = new();
-        }
-
-        public async Task SyncServiceFeeIntoAuditSheetAsync()
-        {
-            try { await ShowAllRecordsAsync(); }
-            catch (Exception ex) { Console.WriteLine($"Could not switch the Service Fee Report to show all records: {ex.Message}"); }
-
-            string gridJson = await _page.EvaluateAsync<string>(@"() => {
-                const clean = t => (t || '').replace(/\s+/g, ' ').trim();
-                const tables = [...document.querySelectorAll('table')].filter(t => t.querySelector('thead th'));
-                const table = tables.find(t => /school\s*id/i.test(t.querySelector('thead').innerText)) || tables[0];
-                if (!table) return JSON.stringify({ headers: [], rows: [] });
-                const headers = [...table.querySelector('thead tr:last-child').cells].map(c => clean(c.textContent));
-                const rows = [...table.querySelectorAll('tbody tr')]
-                    .map(tr => [...tr.cells].map(c => clean(c.textContent)))
-                    .filter(r => r.length === headers.length);
-                return JSON.stringify({ headers, rows });
-            }");
-            var grid = System.Text.Json.JsonSerializer.Deserialize<ServiceFeeGrid>(
-                gridJson, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true })
-                ?? new ServiceFeeGrid();
-
-            int codeCol = grid.Headers.FindIndex(h => Regex.IsMatch(h, @"school\s*id", RegexOptions.IgnoreCase));
-            int amountCol = grid.Headers.FindIndex(h => Regex.IsMatch(h, @"^\s*amount\s*$", RegexOptions.IgnoreCase));
-            if (codeCol < 0 || amountCol < 0)
-                throw new InvalidOperationException(
-                    "Service Fee Report: School ID / Amount column not found. Headers: " + string.Join(" | ", grid.Headers));
-
-            static decimal Money(string text)
-            {
-                string t = (text ?? string.Empty).Replace("$", "").Replace(",", "").Trim();
-                return decimal.TryParse(t, NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0m;
-            }
-
-            var feeBySchool = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-            foreach (var row in grid.Rows)
-            {
-                string code = row[codeCol].Trim();
-                if (code.Length == 0) continue;
-                feeBySchool[code] = (feeBySchool.TryGetValue(code, out var cur) ? cur : 0m) + Money(row[amountCol]);
-            }
-
             try
             {
-                using var package = new ExcelPackage(new FileInfo(auditWorkbookPath));
-                var ws = package.Workbook.Worksheets.FirstOrDefault(w => w.Name == AuditSheetName);
-                if (ws == null || ws.Dimension == null)
-                {
-                    Console.WriteLine($"Audit sheet '{AuditSheetName}' not found; Service Fee Amount was not updated.");
-                    return;
-                }
-
-                var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (int r = 2; r <= ws.Dimension.End.Row; r++)
-                {
-                    string label = (ws.Cells[r, 3].Text ?? string.Empty).Trim();
-                    if (label.StartsWith("Sub Total", StringComparison.OrdinalIgnoreCase)
-                        || label.StartsWith("Grand Total", StringComparison.OrdinalIgnoreCase)) continue;
-                    var m = Regex.Match((ws.Cells[r, 2].Text ?? string.Empty).Trim(), @"\(([^()]*)\)\s*$");
-                    if (!m.Success) continue; // no school code on this row (failed row), leave it alone
-                    string code = m.Groups[1].Value.Trim();
-                    decimal fee = feeBySchool.TryGetValue(code, out var f) ? f : 0m;
-                    if (feeBySchool.ContainsKey(code)) used.Add(code);
-                    ws.Cells[r, ServiceFeeColumn].Value = Math.Round(fee, 2);
-                }
-
-                package.Workbook.Calculate();
-                package.Save();
-
-                decimal reportTotal = feeBySchool.Values.Sum();
-                decimal notInSheet = feeBySchool.Where(kv => !used.Contains(kv.Key)).Sum(kv => kv.Value);
-                Console.WriteLine($"Service Fee Amount (column K) set from the Service Fee Report. Report total (all schools): {reportTotal:0.00}; schools not in the audit sheet: {notInSheet:0.00}.");
+                string json = await _page.EvaluateAsync<string>(@"() => {
+                    const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+                    const tables = [...document.querySelectorAll('table')].filter(t => t.querySelector('thead th'));
+                    const table = tables.find(t => /school\s*id/i.test(t.querySelector('thead').innerText)) || tables[0];
+                    if (!table) return '[]';
+                    const headers = [...table.querySelector('thead tr:last-child').cells].map(c => clean(c.textContent));
+                    const id = headers.findIndex(h => /school\s*id/i.test(h)), amt = headers.findIndex(h => /^\s*amount\s*$/i.test(h));
+                    let trs = [...table.querySelectorAll('tbody tr')];
+                    const jq = window.jQuery;
+                    if (jq && jq.fn && jq.fn.dataTable && jq.fn.dataTable.isDataTable(table))
+                        trs = jq(table).DataTable().rows({ search: 'applied' }).nodes().toArray();
+                    return JSON.stringify(trs.map(tr => [clean(tr.cells[id]?.textContent), clean(tr.cells[amt]?.textContent)]));
+                }");
+                var rows = System.Text.Json.JsonSerializer.Deserialize<List<List<string>>>(json) ?? new();
+                var bySchool = rows.GroupBy(r => r[0]).ToDictionary(g => g.Key,
+                    g => g.Sum(r => decimal.TryParse(r[1].Replace("$", "").Replace(",", ""), NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0m));
+                Console.WriteLine($"Service Fee Report ({rows.Count} row(s)) by School ID: "
+                    + string.Join("; ", bySchool.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value:0.00}"))
+                    + $"; TOTAL={bySchool.Values.Sum():0.00}");
             }
-            catch (Exception ex) when (ex is IOException || ex.ToString().Contains("being used by another process"))
+            catch (Exception ex)
             {
-                throw new IOException($"Could not update Service Fee Amount in '{auditWorkbookPath}'. Close the workbook if it is open in Excel and run again. {ex.Message}", ex);
+                Console.WriteLine($"Could not read the Service Fee Report per school: {ex.Message}");
             }
         }
 

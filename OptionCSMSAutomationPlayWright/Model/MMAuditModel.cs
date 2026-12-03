@@ -33,6 +33,8 @@
         public string Report911 { get; set; } = string.Empty;
         public string Report901 { get; set; } = string.Empty;
         public string Report901LastDay { get; set; } = string.Empty;
+        /// <summary>1.5% service fee on the last day's New/Processing 901 rows, rounded per transaction (as the Acutis report does).</summary>
+        public string Report901LastDayFee { get; set; } = string.Empty;
         public string Report904 { get; set; } = string.Empty;
         public string Report902 { get; set; } = string.Empty;
         public string Report905 { get; set; } = string.Empty;
@@ -42,6 +44,8 @@
         public string TotalAccountCreated { get; set; } = string.Empty;
         public string CreditCardCount { get; set; } = string.Empty;
         public string ECheckCount { get; set; } = string.Empty;
+        public string CreditCardCountLastDay { get; set; } = string.Empty;
+        public string ECheckCountLastDay { get; set; } = string.Empty;
         public string AcctsActivatedLast24Hours { get; set; } = string.Empty;
         public string CompareResults { get; set; } = string.Empty;
     }
@@ -52,6 +56,7 @@
         public string ReportValue { get; set; } = string.Empty;
         /// <summary>Report 901 only: New/Processing amount restricted to the last day (Friday to Sunday on a Monday).</summary>
         public string LastDayValue { get; set; } = "0";
+        public string LastDayFee { get; set; } = "0";
         public string ComparedResult { get; set; } = string.Empty;
     }
 
