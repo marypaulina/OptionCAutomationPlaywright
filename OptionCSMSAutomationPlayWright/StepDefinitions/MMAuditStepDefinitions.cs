@@ -12,10 +12,12 @@ namespace OptionCSMSAutomationPlayWright.StepDefinitions
     {
         private readonly IPage page; // Using Playwright's IPage instead of IWebDriver
         private readonly MMAuditPages mmPage;
+        private readonly ServiceFeeVerificationContext verificationContext;
         //private readonly WaitHelper objWaitHelper;
-        public MMAuditStepDefinitions(IPage page, WaitHelper objWaitHelper) // Constructor
+        public MMAuditStepDefinitions(IPage page, WaitHelper objWaitHelper, ServiceFeeVerificationContext verificationContext) // Constructor
         {
             this.page = page;
+            this.verificationContext = verificationContext;
             //this.objWaitHelper = objWaitHelper;
             this.mmPage = new MMAuditPages(page, objWaitHelper);
 
@@ -106,6 +108,38 @@ namespace OptionCSMSAutomationPlayWright.StepDefinitions
                     $"The school audit completed with {failures.Count} error(s) after the retry pass. Text log: {mmPage.path}",
                     failures);
             }
+        }
+
+        // Service Fee verification: for each school whose audit Service Fee differs from the Acutis Service Fee Report
+        // by more than rounding, run its 901 report and the accounts created in the last 24 hrs and write the
+        // gap analysis into the "Service Fee Gap Analysis" sheet of the audit workbook.
+        // The schools analysed are every mismatched school plus any SchoolCode listed in the step's table (the table
+        // may be empty or omitted to analyse only the mismatches). Any school code can be added.
+        [Then(@"Analyse the Service Fee gap of every mismatched school and of the schools listed below by running the 901 report and the accounts created in the last 24 hours and add it to the verification sheet")]
+        public async Task ThenAnalyseTheServiceFeeGap(Table schoolTable)
+        {
+            if (string.IsNullOrEmpty(verificationContext.WorkbookPath))
+                throw new InvalidOperationException("The Service Fee verification step has not run, so there is no audit workbook to update.");
+
+            var targets = new List<ServiceFeeMismatch>(verificationContext.Mismatches);
+            foreach (var row in schoolTable?.Rows ?? Enumerable.Empty<TableRow>())
+            {
+                string code = row["SchoolCode"].Trim();
+                if (code.Length == 0 || targets.Any(t => string.Equals(t.SchoolCode, code, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                var known = verificationContext.AllSchools.FirstOrDefault(s => string.Equals(s.SchoolCode, code, StringComparison.OrdinalIgnoreCase));
+                targets.Add(known ?? new ServiceFeeMismatch { SchoolCode = code, SchoolName = $"School {code} (not in the audit sheet or the report)" });
+            }
+
+            var gaps = new List<ServiceFeeGap>();
+            foreach (var mismatch in targets)
+            {
+                Console.WriteLine($"Gap analysis for {mismatch.SchoolName} ({mismatch.SchoolCode}): audit {mismatch.AuditAmount:0.00} vs report {mismatch.ReportAmount:0.00}.");
+                gaps.Add(await mmPage.AnalyseServiceFeeGapAsync(mismatch));
+            }
+
+            mmPage.WriteServiceFeeGapSheet(
+                verificationContext.WorkbookPath, gaps, verificationContext.ReportStart, verificationContext.ReportEnd);
         }
 
         // TEMPORARY: re-count only "Acts Activated (Last 24 hrs)" for each listed school and update just that column.

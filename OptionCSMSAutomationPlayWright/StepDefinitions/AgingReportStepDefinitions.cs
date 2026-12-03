@@ -1,4 +1,5 @@
 using Microsoft.Playwright;
+using OptionCSMSAutomationPlayWright.Model;
 using OptionCSMSAutomationPlayWright.SISPages;
 using TechTalk.SpecFlow;
 
@@ -8,10 +9,12 @@ namespace OptionCSMSAutomationPlayWright.StepDefinitions
     public sealed class AgingReportStepDefinitions
     {
         private readonly AgingReportPage agingPage;
+        private readonly ServiceFeeVerificationContext verificationContext;
 
-        public AgingReportStepDefinitions(IPage page)
+        public AgingReportStepDefinitions(IPage page, ServiceFeeVerificationContext verificationContext)
         {
             agingPage = new AgingReportPage(page);
+            this.verificationContext = verificationContext;
         }
 
         [Given(@"Open the dynamic report ""(.*)""")]
@@ -49,6 +52,9 @@ namespace OptionCSMSAutomationPlayWright.StepDefinitions
 
         [Then(@"Attach the Service Fee Report screenshot in the Aging Report sheet")]
         public async Task ThenAttachServiceFeeScreenshot() => await agingPage.AttachServiceFeeScreenshotAsync();
+
+        [Then(@"Compare the Service Fee Amount of each school in the audit workbook with the Service Fee Report and highlight the differences in a new sheet")]
+        public async Task ThenVerifyServiceFeeAgainstAudit() => await agingPage.VerifyServiceFeeAgainstAuditAsync(verificationContext);
 
         // ---- Auto Withdrawals ----
 

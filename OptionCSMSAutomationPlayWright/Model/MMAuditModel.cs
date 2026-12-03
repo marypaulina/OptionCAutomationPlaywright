@@ -46,6 +46,8 @@
         public string ECheckCount { get; set; } = string.Empty;
         public string CreditCardCountLastDay { get; set; } = string.Empty;
         public string ECheckCountLastDay { get; set; } = string.Empty;
+        public List<Row901> Report901Rows { get; set; } = new();
+        public List<string> CreatedLast24Details { get; set; } = new();
         public string AcctsActivatedLast24Hours { get; set; } = string.Empty;
         public string CompareResults { get; set; } = string.Empty;
     }
@@ -57,7 +59,62 @@
         /// <summary>Report 901 only: New/Processing amount restricted to the last day (Friday to Sunday on a Monday).</summary>
         public string LastDayValue { get; set; } = "0";
         public string LastDayFee { get; set; } = "0";
+        public List<Row901> LastDayRows { get; set; } = new();
         public string ComparedResult { get; set; } = string.Empty;
+    }
+
+    // One row of the 901 report for the last day (used to explain a Service Fee gap).
+    public class Row901
+    {
+        public string DateText { get; set; } = string.Empty;
+        public decimal Amount { get; set; }
+        public string Status { get; set; } = string.Empty;
+        /// <summary>New/Processing and dated inside the last-day window, so counted in the Service Fee.</summary>
+        public bool Counted { get; set; }
+        /// <summary>1.5% of Amount, rounded per transaction (only when Counted).</summary>
+        public decimal Fee { get; set; }
+        /// <summary>Set for a row that is dated inside the window by the 901 time but not in the Acutis report.</summary>
+        public string Note { get; set; } = string.Empty;
+    }
+
+    // A Service Fee Report row (all its cells joined) and its Amount.
+    public class ReportFeeLine
+    {
+        public string Details { get; set; } = string.Empty;
+        public decimal Amount { get; set; }
+    }
+
+    // A school whose audit Service Fee differs from the Acutis Service Fee Report by more than rounding.
+    public class ServiceFeeMismatch
+    {
+        public string SchoolCode { get; set; } = string.Empty;
+        public string SchoolName { get; set; } = string.Empty;
+        public decimal AuditAmount { get; set; }
+        public decimal ReportAmount { get; set; }
+        public List<ReportFeeLine> ReportRows { get; set; } = new();
+    }
+
+    // Shared between the verification step and the gap analysis step of the same scenario.
+    public class ServiceFeeVerificationContext
+    {
+        public string WorkbookPath { get; set; } = string.Empty;
+        public DateTime ReportStart { get; set; }
+        public DateTime ReportEnd { get; set; }
+        public List<ServiceFeeMismatch> Mismatches { get; set; } = new();
+        /// <summary>Every school seen in the audit workbook or the report (audit/report amounts and report rows),
+        /// so any school code listed in the feature can be analysed, not only the mismatched ones.</summary>
+        public List<ServiceFeeMismatch> AllSchools { get; set; } = new();
+    }
+
+    // What the 901 report and the accounts created in the last 24 hrs show for one mismatched school.
+    public class ServiceFeeGap
+    {
+        public ServiceFeeMismatch Mismatch { get; set; } = new();
+        public List<Row901> Rows901 { get; set; } = new();
+        public int CcCreated { get; set; }
+        public int ECheckCreated { get; set; }
+        public List<string> CreatedDetails { get; set; } = new();
+        public string Error { get; set; } = string.Empty;
     }
 
     // Ledger Payments Model

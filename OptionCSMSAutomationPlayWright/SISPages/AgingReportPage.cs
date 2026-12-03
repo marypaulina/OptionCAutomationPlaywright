@@ -1,5 +1,6 @@
 using Microsoft.Playwright;
 using OfficeOpenXml;
+using OfficeOpenXml.Style;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using IPage = Microsoft.Playwright.IPage;
@@ -257,7 +258,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     const jq = window.jQuery;
                     if (jq && jq.fn && jq.fn.dataTable && jq.fn.dataTable.isDataTable(table))
                         trs = jq(table).DataTable().rows({ search: 'applied' }).nodes().toArray();
-                    return JSON.stringify(trs.map(tr => [clean(tr.cells[id]?.textContent), clean(tr.cells[amt]?.textContent)]));
+                    return JSON.stringify(trs.map(tr => [clean(tr.cells[id]?.textContent), clean(tr.cells[amt]?.textContent), [...tr.cells].map(c => clean(c.textContent)).join(' | ')]));
                 }");
                 var rows = System.Text.Json.JsonSerializer.Deserialize<List<List<string>>>(json) ?? new();
                 var bySchool = rows.GroupBy(r => r[0]).ToDictionary(g => g.Key,
@@ -551,6 +552,308 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             }
             DeleteScreenshotFiles(imagePaths); // the pictures are now stored inside the workbook
             Console.WriteLine($"Added '{heading}' with its screenshot to sheet '{AgingSheetName}'.");
+        }
+
+        // ------------------------------------------------------------------------------------------------
+        // Service Fee verification: audit workbook column K vs the Acutis Service Fee Report
+        // ------------------------------------------------------------------------------------------------
+
+        private const string VerificationSheetName = "Service Fee Verification";
+        private const string AuditSheetName = "2026-2027";
+        // The Acutis report rounds each transaction's fee, the audit rounds per transaction too, but a cent can still
+        // differ; differences up to this amount are reported as "Rounding difference" instead of a mismatch.
+        private const decimal ServiceFeeRoundingTolerance = 0.05m;
+
+        private sealed class ReportFeeRow
+        {
+            public string SchoolId { get; set; } = string.Empty;
+            public string SchoolName { get; set; } = string.Empty;
+            public decimal Amount { get; set; }
+            public string Details { get; set; } = string.Empty;
+        }
+
+        private sealed class VerificationRow
+        {
+            public string SchoolName { get; set; } = string.Empty;
+            public string SchoolCode { get; set; } = string.Empty;
+            public decimal? AuditAmount { get; set; }
+            public decimal ReportAmount { get; set; }
+            public decimal? Difference { get; set; }
+            public string Status { get; set; } = string.Empty;
+        }
+
+        // Reads every row of the (already run) Service Fee Report: School ID, School Name and Amount.
+        private async Task<List<ReportFeeRow>> ReadServiceFeeRowsAsync()
+        {
+            string json = await _page.EvaluateAsync<string>(@"() => {
+                const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+                const tables = [...document.querySelectorAll('table')].filter(t => t.querySelector('thead th'));
+                const table = tables.find(t => /school\s*id/i.test(t.querySelector('thead').innerText));
+                if (!table) return '[]';
+                const headers = [...table.querySelector('thead tr:last-child').cells].map(c => clean(c.textContent));
+                const id = headers.findIndex(h => /school\s*id/i.test(h));
+                const nm = headers.findIndex(h => /school\s*name/i.test(h));
+                const amt = headers.findIndex(h => /^\s*amount\s*$/i.test(h));
+                let trs = [...table.querySelectorAll('tbody tr')];
+                const jq = window.jQuery;
+                if (jq && jq.fn && jq.fn.dataTable && jq.fn.dataTable.isDataTable(table))
+                    trs = jq(table).DataTable().rows({ search: 'applied' }).nodes().toArray();
+                return JSON.stringify(trs.filter(tr => tr.cells.length > Math.max(id, amt) && !tr.querySelector('td.dataTables_empty'))
+                    .map(tr => [clean(tr.cells[id]?.textContent), nm >= 0 ? clean(tr.cells[nm]?.textContent) : '', clean(tr.cells[amt]?.textContent), [...tr.cells].map(c => clean(c.textContent)).join(' | ')]));
+            }");
+            var raw = System.Text.Json.JsonSerializer.Deserialize<List<List<string>>>(json) ?? new();
+            return raw.Select(r => new ReportFeeRow
+            {
+                SchoolId = r[0].Trim(),
+                SchoolName = r[1].Trim(),
+                Details = r.Count > 3 ? r[3] : string.Empty,
+                Amount = decimal.TryParse(r[2].Replace("$", "").Replace(",", ""), NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0m
+            }).ToList();
+        }
+
+        private static string NormalizeSchoolName(string name)
+            => Regex.Replace((name ?? string.Empty).ToLowerInvariant(), "[^a-z0-9]", "");
+
+        /// <summary>
+        /// Compares column K ("Service Fee Amount") of every school row in today's audit workbook with the Amount of the
+        /// Acutis Service Fee Report (summed per School ID) and writes the result to the "Service Fee Verification"
+        /// sheet of the same workbook: matches green, rounding differences yellow, mismatches red.
+        /// </summary>
+        public async Task VerifyServiceFeeAgainstAuditAsync(Model.ServiceFeeVerificationContext? context = null)
+        {
+            // The workbook is normally in the D: File folder; also look in its "New folder" subfolder, where finished workbooks are kept.
+            string workbookPath = new[] { auditWorkbookPath, Path.Combine(directoryPath, "New folder", Path.GetFileName(auditWorkbookPath)) }
+                .FirstOrDefault(File.Exists)
+                ?? throw new FileNotFoundException($"The audit workbook '{auditWorkbookPath}' (or in its 'New folder') does not exist; run the MM audit first.");
+
+            var reportRows = await ReadServiceFeeRowsAsync();
+            Console.WriteLine($"Service Fee Report: {reportRows.Count} row(s) read for {_serviceFeeStart:MM/dd/yyyy} to {_serviceFeeEnd:MM/dd/yyyy}.");
+
+            // Report amount per School ID (a school can have several rows) and a name lookup for schools without a code.
+            var reportById = new Dictionary<string, (string Name, decimal Amount)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var group in reportRows.GroupBy(r => r.SchoolId, StringComparer.OrdinalIgnoreCase))
+                reportById[group.Key] = (group.First().SchoolName, group.Sum(r => r.Amount));
+            var idByName = new Dictionary<string, string>();
+            foreach (var kv in reportById)
+                idByName[NormalizeSchoolName(kv.Value.Name)] = kv.Key;
+
+            var results = new List<VerificationRow>();
+            var usedReportIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                using var package = new ExcelPackage(new FileInfo(workbookPath));
+                var audit = package.Workbook.Worksheets.FirstOrDefault(w => w.Name == AuditSheetName)
+                            ?? throw new InvalidOperationException($"The audit workbook has no '{AuditSheetName}' sheet.");
+
+                int feeColumn = 11; // K
+                int lastColumn = audit.Dimension?.End.Column ?? 11;
+                for (int c = 1; c <= lastColumn; c++)
+                {
+                    if (Regex.IsMatch(audit.Cells[1, c].Text ?? string.Empty, @"service\s*fee\s*amount", RegexOptions.IgnoreCase))
+                    {
+                        feeColumn = c;
+                        break;
+                    }
+                }
+
+                int lastRow = audit.Dimension?.End.Row ?? 1;
+                for (int r = 2; r <= lastRow; r++)
+                {
+                    string name = (audit.Cells[r, 2].Text ?? string.Empty).Trim();
+                    if (name.Length == 0) continue; // blank row, Sub Total or Grand Total
+
+                    var codeMatch = Regex.Match(name, @"\(([^()]*)\)\s*$");
+                    string code = codeMatch.Success ? codeMatch.Groups[1].Value.Trim() : string.Empty;
+                    string nameOnly = codeMatch.Success ? name.Substring(0, codeMatch.Index).Trim() : name;
+
+                    string? reportId = null;
+                    if (code.Length > 0 && reportById.ContainsKey(code))
+                        reportId = code;
+                    else if (idByName.TryGetValue(NormalizeSchoolName(nameOnly), out var byName))
+                        reportId = byName;
+
+                    decimal reportAmount = 0m;
+                    if (reportId != null)
+                    {
+                        reportAmount = reportById[reportId].Amount;
+                        usedReportIds.Add(reportId);
+                    }
+
+                    object? cell = audit.Cells[r, feeColumn].Value;
+                    decimal? auditAmount = null;
+                    if (cell != null && decimal.TryParse(Convert.ToString(cell, CultureInfo.InvariantCulture),
+                            NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
+                        auditAmount = Math.Round(parsed, 2);
+
+                    var row = new VerificationRow
+                    {
+                        SchoolName = name,
+                        SchoolCode = code.Length > 0 ? code : (reportId ?? string.Empty),
+                        AuditAmount = auditAmount,
+                        ReportAmount = Math.Round(reportAmount, 2)
+                    };
+                    if (auditAmount == null)
+                    {
+                        row.Status = "No audit value (school failed or not run)";
+                    }
+                    else
+                    {
+                        row.Difference = Math.Round(auditAmount.Value - row.ReportAmount, 2);
+                        decimal abs = Math.Abs(row.Difference.Value);
+                        row.Status = abs == 0m ? "Match"
+                            : abs <= ServiceFeeRoundingTolerance ? "Rounding difference"
+                            : reportId == null ? "MISMATCH - school has no row in the report"
+                            : "MISMATCH";
+                    }
+                    results.Add(row);
+                }
+
+                // Schools that are in the report but not in the audit workbook.
+                foreach (var kv in reportById.OrderBy(k => k.Key))
+                {
+                    if (usedReportIds.Contains(kv.Key)) continue;
+                    results.Add(new VerificationRow
+                    {
+                        SchoolName = kv.Value.Name,
+                        SchoolCode = kv.Key,
+                        AuditAmount = null,
+                        ReportAmount = Math.Round(kv.Value.Amount, 2),
+                        Difference = null,
+                        Status = "In the report but not in the audit sheet"
+                    });
+                }
+
+                WriteVerificationSheet(package, results, reportById.Values.Sum(v => v.Amount));
+
+                if (context != null)
+                {
+                    context.WorkbookPath = workbookPath;
+                    context.ReportStart = _serviceFeeStart;
+                    context.ReportEnd = _serviceFeeEnd;
+                    context.AllSchools = results
+                        .Where(x => x.SchoolCode.Length > 0)
+                        .Select(x => new Model.ServiceFeeMismatch
+                        {
+                            SchoolCode = x.SchoolCode,
+                            SchoolName = x.SchoolName,
+                            AuditAmount = x.AuditAmount ?? 0m,
+                            ReportAmount = x.ReportAmount,
+                            ReportRows = reportRows
+                                .Where(rr => string.Equals(rr.SchoolId, x.SchoolCode, StringComparison.OrdinalIgnoreCase))
+                                .Select(rr => new Model.ReportFeeLine { Details = rr.Details, Amount = rr.Amount })
+                                .ToList()
+                        }).ToList();
+                    var mismatchCodes = results
+                        .Where(x => x.Status.StartsWith("MISMATCH", StringComparison.Ordinal) && x.AuditAmount.HasValue)
+                        .Select(x => x.SchoolCode).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    context.Mismatches = context.AllSchools.Where(s => mismatchCodes.Contains(s.SchoolCode)).ToList();
+                }
+                package.Save();
+            }
+            catch (Exception ex) when (ex is IOException || ex.ToString().Contains("being used by another process"))
+            {
+                throw new IOException($"Could not write '{VerificationSheetName}' into '{workbookPath}'. Close the workbook if it is open in Excel and run again. {ex.Message}", ex);
+            }
+
+            int matches = results.Count(r => r.Status == "Match");
+            int rounding = results.Count(r => r.Status == "Rounding difference");
+            int bad = results.Count - matches - rounding;
+            Console.WriteLine($"Service Fee verification: {results.Count} school(s) - {matches} match, {rounding} rounding difference(s), {bad} mismatch/other. Sheet '{VerificationSheetName}' written to {workbookPath}.");
+            foreach (var r in results.Where(r => r.Status != "Match" && r.Status != "Rounding difference"))
+            {
+                Console.WriteLine($"  {r.Status}: {r.SchoolName} ({r.SchoolCode}) audit={(r.AuditAmount?.ToString("0.00") ?? "-")} report={r.ReportAmount:0.00}");
+                // Show the Service Fee Report rows behind the report amount, to see why the school differs.
+                foreach (var detail in reportRows.Where(x => string.Equals(x.SchoolId, r.SchoolCode, StringComparison.OrdinalIgnoreCase)))
+                    Console.WriteLine($"      report row: {detail.Details}");
+            }
+        }
+
+        private void WriteVerificationSheet(ExcelPackage package, List<VerificationRow> rows, decimal reportGrandTotal)
+        {
+            var old = package.Workbook.Worksheets.FirstOrDefault(w => w.Name == VerificationSheetName);
+            if (old != null) package.Workbook.Worksheets.Delete(old);
+            var ws = package.Workbook.Worksheets.Add(VerificationSheetName);
+
+            var green = System.Drawing.ColorTranslator.FromHtml("#C6EFCE");
+            var yellow = System.Drawing.ColorTranslator.FromHtml("#FFEB9C");
+            var red = System.Drawing.ColorTranslator.FromHtml("#FFC7CE");
+            var orange = System.Drawing.ColorTranslator.FromHtml("#F8CBAD");
+            var darkRed = System.Drawing.ColorTranslator.FromHtml("#9C0006");
+
+            ws.Cells["A1"].Value = "Service Fee Verification - audit sheet (column K) vs Acutis Service Fee Report";
+            ws.Cells["A1"].Style.Font.Bold = true;
+            ws.Cells["A1"].Style.Font.Size = 14;
+            ws.Cells["A2"].Value = $"Acutis Service Fee Report dates: {_serviceFeeStart:MM/dd/yyyy} to {_serviceFeeEnd:MM/dd/yyyy}   |   Verified on {DateTime.Now:MM/dd/yyyy hh:mm tt}";
+            ws.Cells["A3"].Value = $"Green = match; Yellow = rounding difference (up to ${ServiceFeeRoundingTolerance:0.00}); Red = mismatch; Orange = school missing on one side.";
+
+            string[] headers = { "#", "School Name", "School Code", "Service Fee in Audit Sheet (K)", "Service Fee in Acutis Report", "Difference (Audit - Report)", "Status" };
+            for (int i = 0; i < headers.Length; i++)
+                ws.Cells[5, i + 1].Value = headers[i];
+            using (var header = ws.Cells[5, 1, 5, headers.Length])
+            {
+                header.Style.Font.Bold = true;
+                header.Style.Font.Color.SetColor(System.Drawing.Color.White);
+                header.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                header.Style.Fill.BackgroundColor.SetColor(System.Drawing.ColorTranslator.FromHtml("#4F6228"));
+                header.Style.WrapText = true;
+                header.Style.VerticalAlignment = ExcelVerticalAlignment.Center;
+            }
+
+            int rowIndex = 6;
+            int number = 1;
+            foreach (var r in rows)
+            {
+                ws.Cells[rowIndex, 1].Value = number++;
+                ws.Cells[rowIndex, 2].Value = r.SchoolName;
+                ws.Cells[rowIndex, 3].Value = r.SchoolCode;
+                if (r.AuditAmount.HasValue) ws.Cells[rowIndex, 4].Value = r.AuditAmount.Value;
+                ws.Cells[rowIndex, 5].Value = r.ReportAmount;
+                if (r.Difference.HasValue) ws.Cells[rowIndex, 6].Value = r.Difference.Value;
+                ws.Cells[rowIndex, 7].Value = r.Status;
+
+                var color = r.Status == "Match" ? green
+                    : r.Status == "Rounding difference" ? yellow
+                    : r.Status.StartsWith("MISMATCH", StringComparison.Ordinal) ? red
+                    : orange;
+                using (var range = ws.Cells[rowIndex, 1, rowIndex, headers.Length])
+                {
+                    range.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    range.Style.Fill.BackgroundColor.SetColor(color);
+                    if (color == red)
+                    {
+                        range.Style.Font.Bold = true;
+                        range.Style.Font.Color.SetColor(darkRed);
+                    }
+                }
+                rowIndex++;
+            }
+
+            int totalRow = rowIndex + 1;
+            ws.Cells[totalRow, 2].Value = "Total (schools in the audit sheet)";
+            ws.Cells[totalRow, 4].Value = Math.Round(rows.Where(r => r.AuditAmount.HasValue).Sum(r => r.AuditAmount!.Value), 2);
+            ws.Cells[totalRow, 5].Value = Math.Round(rows.Where(r => r.AuditAmount.HasValue).Sum(r => r.ReportAmount), 2);
+            ws.Cells[totalRow, 6].Formula = $"ROUND(D{totalRow}-E{totalRow},2)";
+            ws.Cells[totalRow + 1, 2].Value = "Acutis report total (all schools in the report)";
+            ws.Cells[totalRow + 1, 5].Value = Math.Round(reportGrandTotal, 2);
+            using (var totals = ws.Cells[totalRow, 1, totalRow + 1, headers.Length])
+            {
+                totals.Style.Font.Bold = true;
+                totals.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                totals.Style.Fill.BackgroundColor.SetColor(System.Drawing.ColorTranslator.FromHtml("#D9D9D9"));
+            }
+
+            ws.Cells[6, 4, totalRow + 1, 6].Style.Numberformat.Format = "$#,##0.00;[Red]-$#,##0.00";
+            ws.Cells[6, 4, totalRow + 1, 6].Style.HorizontalAlignment = ExcelHorizontalAlignment.Right;
+            ws.Column(1).Width = 5;
+            ws.Column(2).Width = 46;
+            ws.Column(3).Width = 13;
+            ws.Column(4).Width = 20;
+            ws.Column(5).Width = 20;
+            ws.Column(6).Width = 20;
+            ws.Column(7).Width = 42;
+            ws.Row(5).Height = 32;
+            ws.View.FreezePanes(6, 1);
         }
 
         private async Task<int> CountBodyRowsAsync()

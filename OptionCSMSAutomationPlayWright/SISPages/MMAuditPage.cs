@@ -1586,6 +1586,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
         // Set by CountActivatedLast24HoursAsync: CC / eCheck accounts created in the last 24 hours (school time).
         private int _ccCreatedLast24;
         private int _eCheckCreatedLast24;
+        private readonly List<string> _createdLast24Detail = new();
 
         private async Task<int> CountActivatedLast24HoursAsync()
         {
@@ -1671,6 +1672,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 // using its date created column. These get the $1 setup fee in the Service Fee Amount column.
                 _ccCreatedLast24 = 0;
                 _eCheckCreatedLast24 = 0;
+                _createdLast24Detail.Clear();
                 int createdParsed = 0;
                 DateTime newestCreated = DateTime.MinValue;
                 var historyHeaders = await _page.Locator(
@@ -1735,6 +1737,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         {
                             if (isCc) _ccCreatedLast24++;
                             else _eCheckCreatedLast24++;
+                            _createdLast24Detail.Add($"{(isCc ? "Credit Card" : "eCheck")} account created {createdOn:MM/dd/yyyy hh:mm:ss tt}");
                         }
                     }
 
@@ -1926,6 +1929,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 objreport.AcctsActivatedLast24Hours = activatedCount.ToString();
                 objreport.CreditCardCountLastDay = _ccCreatedLast24.ToString();
                 objreport.ECheckCountLastDay = _eCheckCreatedLast24.ToString();
+                objreport.CreatedLast24Details = _createdLast24Detail.ToList();
 
                 // Write result to log file
                 await using (StreamWriter writer = new StreamWriter(path, true))
@@ -2449,14 +2453,36 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         string dateText = (await dateCell.InnerTextAsync()).Trim();
                         await auditWriter.WriteLineAsync(
                             $"  901 row: {dateText} | {(await amountCell.InnerTextAsync()).Trim()} | {status}");
+                        string text = (await amountCell.InnerTextAsync()).Replace("$", "").Replace(",", "").Trim();
+                        decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var v);
+                        // Keep every row of the last-day window (counted or not) so a Service Fee gap can be explained.
+                        var rowInfo = new Row901 { DateText = dateText, Amount = v, Status = status };
+                        // The Acutis Service Fee Report shows each transaction 3 hours later than this 901 report, so the
+                        // day a transaction belongs to is decided on the time + 3 hours.
+                        const int ServiceFeeReportHourShift = 3;
+                        if (DateTime.TryParse(dateText, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out var rowDate)
+                            && rowDate.AddHours(ServiceFeeReportHourShift).Date >= lastDayStart.Date
+                            && rowDate.AddHours(ServiceFeeReportHourShift).Date <= lastDayEnd.Date)
+                            reportData.LastDayRows.Add(rowInfo);
+                        else if (rowDate != default && rowDate.Date >= lastDayStart.Date && rowDate.Date <= lastDayEnd.Date)
+                        {
+                            // Dated inside the window by the 901 time but on another day in the Acutis report (+3 h): shown in
+                            // the gap analysis as a record that is not counted, so the gap is visible as a row.
+                            rowInfo.Note = $"Not counted: dated {rowDate.AddHours(ServiceFeeReportHourShift):MM/dd/yyyy hh:mm tt} in the Acutis report (+3 h)";
+                            rowInfo.Fee = Math.Ceiling(v * 0.015m * 100m) / 100m;
+                            reportData.LastDayRows.Add(rowInfo);
+                        }
                         if (status != "New" && status != "Processing") continue;
                         if (!DateTime.TryParse(dateText, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out var txnDate)
-                            || txnDate.Date < lastDayStart.Date || txnDate.Date > lastDayEnd.Date) continue;
-                        string text = (await amountCell.InnerTextAsync()).Replace("$", "").Replace(",", "").Trim();
-                        if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var v))
+                            || txnDate.AddHours(ServiceFeeReportHourShift).Date < lastDayStart.Date
+                            || txnDate.AddHours(ServiceFeeReportHourShift).Date > lastDayEnd.Date) continue;
+                        if (decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out v))
                         {
                             lastDayAmount += v;
-                            lastDayFee += Math.Round(v * 0.015m, 2, MidpointRounding.AwayFromZero);
+                            // The Acutis report rounds each fee up to the next cent (808.20 x 1.5% = 12.123 -> 12.13).
+                            rowInfo.Fee = Math.Ceiling(v * 0.015m * 100m) / 100m;
+                            rowInfo.Counted = true;
+                            lastDayFee += rowInfo.Fee;
                             inWindow++;
                         }
                     }
@@ -2493,9 +2519,9 @@ namespace OptionCSMSAutomationPlayWright.SISPages
         #endregion
 
         #region Loop all the MM Reports, Read and Write amounts
-        public async Task<Report> LoopFilterAsync(string schoolIdentifier)
+        public async Task<Report> LoopFilterAsync(string schoolIdentifier, Int64[]? onlyReports = null)
         {
-            Int64[] reportIds = new Int64[5] { 911, 901, 904, 902, 905 };
+            Int64[] reportIds = onlyReports ?? new Int64[5] { 911, 901, 904, 902, 905 };
             Report objReport = new Report();
 
             if (reportIds.Length > 0)
@@ -2525,6 +2551,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                                 objReport.Report901 = reportData.ReportValue;
                                 objReport.Report901LastDay = reportData.LastDayValue;
                                 objReport.Report901LastDayFee = reportData.LastDayFee;
+                                objReport.Report901Rows = reportData.LastDayRows;
                                 await writer.WriteLineAsync($"eCheck Transaction Detail (901) Report Value in New/Processing Status: {reportData.ReportValue}");
                                 break;
                             case 904:
@@ -2553,6 +2580,242 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             }
             return objReport;
         }
+        #endregion
+
+        #region Service Fee gap analysis
+
+        // Runs the 901 report and the Account History (accounts created in the last 24 hrs) for one school whose audit
+        // Service Fee differs from the Acutis Service Fee Report, so the gap can be explained.
+        public async Task<ServiceFeeGap> AnalyseServiceFeeGapAsync(ServiceFeeMismatch mismatch)
+        {
+            var gap = new ServiceFeeGap { Mismatch = mismatch };
+            try
+            {
+                await BackToAcutisAsync();
+                await OpenSchoolAsync(mismatch.SchoolCode);
+                await HandleMMMaintenancePopupIfPresentAsync();
+                await HandleMMReactivatedPopupIfPresentAsync();
+                await NavigateToFeeManagementAsync();
+                await VerifyFeeManagementAsync();
+                Report report = await LoopFilterAsync(mismatch.SchoolCode, new long[] { 901 });
+                await VerifyAccountStatusAsync(report);
+                gap.Rows901 = report.Report901Rows;
+                gap.CcCreated = ConvertToInt(report.CreditCardCountLastDay ?? "0");
+                gap.ECheckCreated = ConvertToInt(report.ECheckCountLastDay ?? "0");
+                gap.CreatedDetails = report.CreatedLast24Details;
+                Console.WriteLine(
+                    $"Gap analysis {mismatch.SchoolCode}: {gap.Rows901.Count} 901 row(s) in the window, " +
+                    $"{gap.Rows901.Count(r => r.Counted)} counted; accounts created in the last 24 hrs - CC {gap.CcCreated}, eCheck {gap.ECheckCreated}.");
+            }
+            catch (Exception ex)
+            {
+                gap.Error = ex.Message.Split('\n')[0];
+                Console.WriteLine($"Gap analysis for {mismatch.SchoolCode} failed: {ex.Message.Split('\n')[0]}");
+            }
+            return gap;
+        }
+
+        // Writes the "Service Fee Gap Analysis" sheet: for each school the 901 rows and setup-fee accounts the audit
+        // counted, the Service Fee Report rows, and which of them have no counterpart on the other side.
+        public void WriteServiceFeeGapSheet(string workbookPath, List<ServiceFeeGap> gaps, DateTime start, DateTime end)
+        {
+            ExcelPackage.LicenseContext = LicenseContext.NonCommercial;
+            var green = System.Drawing.ColorTranslator.FromHtml("#C6EFCE");
+            var red = System.Drawing.ColorTranslator.FromHtml("#FFC7CE");
+            var darkRed = System.Drawing.ColorTranslator.FromHtml("#9C0006");
+            var orange = System.Drawing.ColorTranslator.FromHtml("#F8CBAD");
+            var gray = System.Drawing.ColorTranslator.FromHtml("#D9D9D9");
+
+            using var package = new ExcelPackage(new FileInfo(workbookPath));
+            // The gap analysis is a section of the "Service Fee Verification" sheet, below the school table.
+            var ws = package.Workbook.Worksheets.FirstOrDefault(w => w.Name == "Service Fee Verification")
+                     ?? package.Workbook.Worksheets.Add("Service Fee Verification");
+            const string sectionTitle = "Service Fee Gap Analysis - why the audit Service Fee differs from the Acutis Service Fee Report";
+            int row = (ws.Dimension?.End.Row ?? 0) + 3;
+            for (int r = 1; r <= (ws.Dimension?.End.Row ?? 0); r++)
+            {
+                // A previous gap section is replaced (clear it from its title row down).
+                if ((ws.Cells[r, 2].Text ?? string.Empty).StartsWith("Service Fee Gap Analysis", StringComparison.Ordinal))
+                {
+                    ws.Cells[r, 1, ws.Dimension!.End.Row + 1, 8].Clear();
+                    row = r;
+                    break;
+                }
+            }
+
+            ws.Cells[row, 2].Value = sectionTitle;
+            ws.Cells[row, 2].Style.Font.Bold = true;
+            ws.Cells[row, 2].Style.Font.Size = 14;
+            row++;
+            ws.Cells[row, 2].Value = $"Service Fee Report dates: {start:MM/dd/yyyy} to {end:MM/dd/yyyy}   |   Green = found on both sides; Red = counted in the audit but not in the report; Orange = in the report but not in the audit.";
+            row += 2;
+            int sectionFirstRow = row;
+
+            if (gaps.Count == 0)
+            {
+                ws.Cells[row, 2].Value = "No school was selected for the gap analysis (no mismatch and no school code listed).";
+            }
+
+            foreach (var gap in gaps)
+            {
+                var m = gap.Mismatch;
+                ws.Cells[row, 2].Value = $"{(m.SchoolName.Contains("(" + m.SchoolCode + ")") ? m.SchoolName : m.SchoolName + " (" + m.SchoolCode + ")")}   |   Audit ${m.AuditAmount:0.00}  vs  Acutis report ${m.ReportAmount:0.00}  =  gap ${m.AuditAmount - m.ReportAmount:0.00}";
+                using (var h = ws.Cells[row, 2, row, 7])
+                {
+                    h.Style.Font.Bold = true;
+                    h.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    h.Style.Fill.BackgroundColor.SetColor(gray);
+                }
+                row++;
+
+                if (gap.Error.Length > 0)
+                {
+                    ws.Cells[row, 2].Value = $"Could not run the 901 report / account history for this school: {gap.Error}";
+                    ws.Cells[row, 2].Style.Font.Color.SetColor(darkRed);
+                    row += 2;
+                    continue;
+                }
+
+                // Side-by-side: each 901 row / setup account the audit counted next to its Acutis report row (matched by fee).
+                var matched = new bool[m.ReportRows.Count];
+                int TakeReportLine(decimal fee)
+                {
+                    for (int i = 0; i < m.ReportRows.Count; i++)
+                    {
+                        if (!matched[i] && Math.Abs(m.ReportRows[i].Amount - fee) <= 0.01m)
+                        {
+                            matched[i] = true;
+                            return i;
+                        }
+                    }
+                    return -1;
+                }
+                string ReportTime(int i) => m.ReportRows[i].Details.Split('|')[0].Trim();
+
+                decimal auditOnly = 0m;
+                decimal feeTotal = 0m;
+                int setupCount = gap.CcCreated + gap.ECheckCreated;
+
+                string[] head = { "901 Time (audit)", "901 Amount", "Fee (audit)", "Acutis report time", "Acutis report fee", "Result" };
+                for (int c = 0; c < head.Length; c++) ws.Cells[row, c + 2].Value = head[c];
+                ws.Cells[row, 2, row, 7].Style.Font.Bold = true;
+                row++;
+
+                void WriteLine(string auditText, decimal? amount, decimal? fee, int reportIndex)
+                {
+                    ws.Cells[row, 2].Value = auditText;
+                    if (amount.HasValue) ws.Cells[row, 3].Value = amount.Value;
+                    if (fee.HasValue) ws.Cells[row, 4].Value = fee.Value;
+                    bool found = reportIndex >= 0;
+                    if (found)
+                    {
+                        ws.Cells[row, 5].Value = ReportTime(reportIndex);
+                        ws.Cells[row, 6].Value = m.ReportRows[reportIndex].Amount;
+                    }
+                    ws.Cells[row, 7].Value = found ? "Match" : "not in the report";
+                    using var rr = ws.Cells[row, 2, row, 7];
+                    rr.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    rr.Style.Fill.BackgroundColor.SetColor(found ? green : red);
+                    if (!found)
+                    {
+                        rr.Style.Font.Bold = true;
+                        rr.Style.Font.Color.SetColor(darkRed);
+                    }
+                    row++;
+                }
+
+                if (gap.Rows901.Count == 0)
+                {
+                    ws.Cells[row, 2].Value = "(no 901 rows in the date window)";
+                    row++;
+                }
+                foreach (var r in gap.Rows901)
+                {
+                    if (!r.Counted)
+                    {
+                        ws.Cells[row, 2].Value = r.DateText;
+                        ws.Cells[row, 3].Value = r.Amount;
+                        bool shifted = r.Note.Length > 0;
+                        if (shifted) ws.Cells[row, 4].Value = r.Fee;
+                        ws.Cells[row, 7].Value = shifted ? r.Note : $"not counted (status {r.Status})";
+                        if (shifted)
+                        {
+                            using var sr = ws.Cells[row, 2, row, 7];
+                            sr.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                            sr.Style.Fill.BackgroundColor.SetColor(orange);
+                            sr.Style.Font.Bold = true;
+                        }
+                        row++;
+                        continue;
+                    }
+                    feeTotal += r.Fee;
+                    int idx = TakeReportLine(r.Fee);
+                    if (idx < 0) auditOnly += r.Fee;
+                    WriteLine(r.DateText, r.Amount, r.Fee, idx);
+                }
+
+                for (int i = 0; i < setupCount; i++)
+                {
+                    string detail = i < gap.CreatedDetails.Count ? gap.CreatedDetails[i] : "account created";
+                    feeTotal += 1.00m;
+                    int idx = TakeReportLine(1.00m);
+                    if (idx < 0) auditOnly += 1.00m;
+                    WriteLine($"setup, 1 account ({detail})", null, 1.00m, idx);
+                }
+                if (setupCount == 0)
+                {
+                    ws.Cells[row, 2].Value = "setup fee: no accounts created in the last 24 hrs";
+                    row++;
+                }
+
+                decimal reportOnly = 0m;
+                for (int i = 0; i < m.ReportRows.Count; i++)
+                {
+                    if (matched[i]) continue;
+                    ws.Cells[row, 2].Value = "not in the audit";
+                    ws.Cells[row, 5].Value = ReportTime(i);
+                    ws.Cells[row, 6].Value = m.ReportRows[i].Amount;
+                    ws.Cells[row, 7].Value = "ONLY in the report";
+                    using var rr = ws.Cells[row, 2, row, 7];
+                    rr.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    rr.Style.Fill.BackgroundColor.SetColor(orange);
+                    reportOnly += m.ReportRows[i].Amount;
+                    row++;
+                }
+
+                // Totals
+                ws.Cells[row, 2].Value = "Total";
+                ws.Cells[row, 4].Value = feeTotal;
+                ws.Cells[row, 6].Value = m.ReportRows.Sum(x => x.Amount);
+                ws.Cells[row, 2, row, 7].Style.Font.Bold = true;
+                row++;
+
+                // Gap amount as real numbers: audit sheet (column K) vs Acutis report.
+                ws.Cells[row, 2].Value = "Service Fee in the audit sheet (column K)  |  Service Fee in the Acutis report";
+                ws.Cells[row, 4].Value = m.AuditAmount;
+                ws.Cells[row, 6].Value = m.ReportAmount;
+                row++;
+                ws.Cells[row, 2].Value = "GAP (audit sheet - Acutis report)";
+                ws.Cells[row, 4].Value = Math.Round(m.AuditAmount - m.ReportAmount, 2);
+                ws.Cells[row, 7].Value = Math.Abs(m.AuditAmount - m.ReportAmount) < 0.005m ? "No gap" : "Gap";
+                using (var gp = ws.Cells[row, 2, row, 7])
+                {
+                    gp.Style.Font.Bold = true;
+                    gp.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    gp.Style.Fill.BackgroundColor.SetColor(Math.Abs(m.AuditAmount - m.ReportAmount) < 0.005m ? green : red);
+                }
+                row++;
+                ws.Cells[row, 2].Value = $"Recalculated now with the current rules ${feeTotal:0.00} (Acutis report ${m.ReportAmount:0.00}); Audit sheet value ${m.AuditAmount:0.00}" + (Math.Abs(feeTotal - m.AuditAmount) > 0.005m ? " - the audit sheet is out of date, re-run this school's audit. " : ". ") + $"Counted now but not in the report ${auditOnly:0.00}; in the report but not now ${reportOnly:0.00}.";
+// in the audit but not in the report ${auditOnly:0.00}; in the report but not in the audit ${reportOnly:0.00}; explained gap ${auditOnly - reportOnly:0.00}.";
+                row += 2;
+            }
+
+            ws.Cells[sectionFirstRow, 3, row, 4].Style.Numberformat.Format = "$#,##0.00";
+            ws.Cells[sectionFirstRow, 6, row, 6].Style.Numberformat.Format = "$#,##0.00";
+            package.Save();
+            Console.WriteLine($"Gap analysis section written to sheet 'Service Fee Verification' of {workbookPath} for {gaps.Count} school(s).");
+        }
+
         #endregion
 
         #region Write all the data into Excel
