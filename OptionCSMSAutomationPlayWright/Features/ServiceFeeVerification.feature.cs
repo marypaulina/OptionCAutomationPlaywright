@@ -135,7 +135,7 @@ this.ScenarioInitialize(scenarioInfo);
                 TechTalk.SpecFlow.Table table5 = new TechTalk.SpecFlow.Table(new string[] {
                             "SchoolCode"});
                 table5.AddRow(new string[] {
-                            "5158"});
+                            "8188"});
 #line 20
  testRunner.And("Analyse the Service Fee gap of every mismatched school and of the schools listed " +
                         "below by running the 901 report and the accounts created in the last 24 hours an" +

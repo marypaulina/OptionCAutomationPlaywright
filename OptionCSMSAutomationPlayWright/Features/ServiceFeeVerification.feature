@@ -19,4 +19,4 @@ Scenario: 001_Cross verify the Service Fee Amount of each school in the audit wo
 	# (the header row alone = mismatched schools only). Result is a section below the table in the "Service Fee Verification" sheet.
 	And Analyse the Service Fee gap of every mismatched school and of the schools listed below by running the 901 report and the accounts created in the last 24 hours and add it to the verification sheet
 	| SchoolCode |
-	| 5158       |
+	| 8188       |

@@ -443,39 +443,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             await ReactivatedCloseIcon.ClickAsync();
             Console.WriteLine("Reactivated popup closed successfully.");
         }
-
-        //public async Task<bool> VerifyAdminDashboardAsync()
-        //    {
-        //        try
-        //        {
-        //            // Wait for the admin dashboard section to be visible
-        //            var dashboardLocator = _page.Locator("//*[@id='sec-slider']/div");
-        //            await dashboardLocator.WaitForAsync();
-        //            // Check if the admin dashboard element is enabled
-        //            bool isDashboardEnabled = await AdminDashboard.IsEnabledAsync();
-        //            if (!isDashboardEnabled)
-        //            {
-        //                Console.WriteLine("Admin Dashboard is NOT enabled.");
-        //                return false;
-        //            }
-        //            Console.WriteLine("Logged in Successfully and Admin Dashboard is opened.");
-        //            await SchoolName.WaitForAsync(); // Wait for the school name element to be present          
-        //            string getSchoolName = (await SchoolName.TextContentAsync())?.Trim() ?? "Unknown School";// Get and trim the school name text
-        //            // Ensure the log file directory exists
-        //            if (!Directory.Exists(directoryPath))
-        //            {
-        //                Directory.CreateDirectory(directoryPath);
-        //            }
-        //            await File.AppendAllTextAsync(path, $"School Name: {getSchoolName}\n");// Append the school name to the audit log file
-        //            return true;
-        //        }
-        //        catch (Exception ex)
-        //        {
-        //            Console.WriteLine($"Error in VerifyAdminDashboardAsync: {ex.Message}");
-        //            return false;
-        //        }
-        //    }
-
+   
         public async Task<bool> VerifyAdminDashboardAsync()
         {
             try
@@ -2382,8 +2350,8 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     // The picker rejects a start date that equals the end date (it blanks the Start Date), so ask for a
                     // slightly wider range (the day before / the day after) and keep only the rows whose Transaction
                     // Date is inside the real last-day window below.
-                    DateTime wideStart = lastDayStart.AddDays(-1);
-                    DateTime wideEnd = lastDayEnd.AddDays(1);
+                    DateTime wideStart = lastDayStart;   // yesterday only, like the Service Fee Report
+                    DateTime wideEnd = lastDayEnd;
                     await TypeDateAsync(TransStartDateFilter, wideStart);
                     if (endEditable)
                         await TypeDateAsync(endFilter, wideEnd);
@@ -2459,7 +2427,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         var rowInfo = new Row901 { DateText = dateText, Amount = v, Status = status };
                         // The Acutis Service Fee Report shows each transaction 3 hours later than this 901 report, so the
                         // day a transaction belongs to is decided on the time + 3 hours.
-                        const int ServiceFeeReportHourShift = 3;
+                        const int ServiceFeeReportHourShift = 0;   // was 3: only the selected day is loaded now
                         if (DateTime.TryParse(dateText, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out var rowDate)
                             && rowDate.AddHours(ServiceFeeReportHourShift).Date >= lastDayStart.Date
                             && rowDate.AddHours(ServiceFeeReportHourShift).Date <= lastDayEnd.Date)
