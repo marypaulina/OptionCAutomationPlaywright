@@ -122,31 +122,7 @@ this.ScenarioInitialize(scenarioInfo);
                             "SchoolCode",
                             "StartDate"});
                 table3.AddRow(new string[] {
-                            "7291",
-                            "07/01/2026"});
-                table3.AddRow(new string[] {
-                            "7304",
-                            "07/01/2026"});
-                table3.AddRow(new string[] {
-                            "8763",
-                            "07/08/2026"});
-                table3.AddRow(new string[] {
-                            "8308",
-                            "06/18/2026"});
-                table3.AddRow(new string[] {
-                            "142",
-                            "05/22/2026"});
-                table3.AddRow(new string[] {
-                            "7296",
-                            "07/20/2026"});
-                table3.AddRow(new string[] {
-                            "8417",
-                            "07/20/2026"});
-                table3.AddRow(new string[] {
-                            "8369",
-                            "07/20/2026"});
-                table3.AddRow(new string[] {
-                            "8407",
+                            "6904",
                             "07/20/2026"});
                 table3.AddRow(new string[] {
                             "8188",
@@ -155,17 +131,50 @@ this.ScenarioInitialize(scenarioInfo);
                             "8232",
                             "07/20/2026"});
                 table3.AddRow(new string[] {
-                            "8545",
-                            "06/14/2026"});
-                table3.AddRow(new string[] {
                             "8235",
                             "06/26/2026"});
                 table3.AddRow(new string[] {
-                            "6904",
-                            "07/20/2026"});
+                            "8308",
+                            "06/18/2026"});
                 table3.AddRow(new string[] {
                             "8351",
                             "06/22/2026"});
+                table3.AddRow(new string[] {
+                            "8369",
+                            "07/20/2026"});
+                table3.AddRow(new string[] {
+                            "8407",
+                            "07/20/2026"});
+                table3.AddRow(new string[] {
+                            "8417",
+                            "07/20/2026"});
+                table3.AddRow(new string[] {
+                            "8545",
+                            "06/14/2026"});
+                table3.AddRow(new string[] {
+                            "8763",
+                            "07/08/2026"});
+                table3.AddRow(new string[] {
+                            "8298",
+                            "07/20/2026"});
+                table3.AddRow(new string[] {
+                            "8400",
+                            "06/10/2026"});
+                table3.AddRow(new string[] {
+                            "8507",
+                            "06/19/2026"});
+                table3.AddRow(new string[] {
+                            "7291",
+                            "07/01/2026"});
+                table3.AddRow(new string[] {
+                            "7304",
+                            "07/01/2026"});
+                table3.AddRow(new string[] {
+                            "7296",
+                            "07/20/2026"});
+                table3.AddRow(new string[] {
+                            "142",
+                            "05/22/2026"});
 #line 11
  testRunner.And("Open all the MM schools and audit the fee details everyday", ((string)(null)), table3, "And ");
 #line hidden
