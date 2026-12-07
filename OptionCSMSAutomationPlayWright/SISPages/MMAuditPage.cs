@@ -1641,6 +1641,8 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 _ccCreatedLast24 = 0;
                 _eCheckCreatedLast24 = 0;
                 _createdLast24Detail.Clear();
+                // The $1 setup fee counts accounts created yesterday (Friday to Sunday on a Monday), the same days as the 901 report.
+                var (setupFeeStart, setupFeeEnd) = AgingReportPage.GetServiceFeeDateRange(AgingReportPage.GetIndianToday());
                 int createdParsed = 0;
                 DateTime newestCreated = DateTime.MinValue;
                 var historyHeaders = await _page.Locator(
@@ -1701,7 +1703,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         {
                             LogToFile($"Unable to parse Created On date: sort='{createdSort}' text='{createdText}'");
                         }
-                        if (parsed && createdOn >= last24Hours && createdOn <= currentTime)
+                        if (parsed && createdOn.Date >= setupFeeStart.Date && createdOn.Date <= setupFeeEnd.Date)
                         {
                             if (isCc) _ccCreatedLast24++;
                             else _eCheckCreatedLast24++;
@@ -1746,7 +1748,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                 }
                 LogToFile(
                     $"Created On: parsed {createdParsed} date(s); newest created {(createdParsed > 0 ? newestCreated.ToString("MM/dd/yyyy hh:mm:ss tt", CultureInfo.InvariantCulture) : "n/a")}; " +
-                    $"created in last 24 hrs - CC: {_ccCreatedLast24}, eCheck: {_eCheckCreatedLast24}.");
+                    $"created {setupFeeStart:MM/dd/yyyy}-{setupFeeEnd:MM/dd/yyyy} - CC: {_ccCreatedLast24}, eCheck: {_eCheckCreatedLast24}.");
                 LogToFile(
                     $"Total Accounts Activated in the Last 24 Hours: {activatedCount}");
                 return activatedCount;
