@@ -22,7 +22,6 @@ Scenario: 001_To generate the Daily MM audit report for all the MM schools and c
 		| St. Bridget School - River Falls | 07/08/2026 |
 		| 7303                             | 07/06/2026 |
 		| 8958                             | 06/25/2026 |
-##CST @11.30 AM
 		| 7304                             | 07/01/2026 |
 		| 7296                             | 07/20/2026 |
 ##MST @12.30 PM	

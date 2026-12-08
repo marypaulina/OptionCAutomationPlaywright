@@ -2416,6 +2416,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         await RecordLength.SelectOptionAsync("-1");
 
                     int scanned = 0, inWindow = 0;
+                    var seenRows901 = new HashSet<string>();
                     foreach (var row in tableShown ? await _page.QuerySelectorAllAsync("//table//tbody/tr") : new List<IElementHandle>())
                     {
                         var dateCell = await row.QuerySelectorAsync("td:nth-of-type(3)");   // Transaction Date
@@ -2431,6 +2432,10 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                         decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var v);
                         // Keep every row of the last-day window (counted or not) so a Service Fee gap can be explained.
                         var rowInfo = new Row901 { DateText = dateText, Amount = v, Status = status };
+                        var allCells = await row.QuerySelectorAllAsync("td");
+                        var cellTexts = new List<string>();
+                        foreach (var cell in allCells) cellTexts.Add(Regex.Replace((await cell.InnerTextAsync()).Trim(), @"\s+", " "));
+                        rowInfo.Details = string.Join(" | ", cellTexts);
                         // The Acutis Service Fee Report shows each transaction 3 hours later than this 901 report, so the
                         // day a transaction belongs to is decided on the time + 3 hours.
                         const int ServiceFeeReportHourShift = 0;   // was 3: only the selected day is loaded now
@@ -2445,6 +2450,15 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                             rowInfo.Note = $"Not counted: dated {rowDate.AddHours(ServiceFeeReportHourShift):MM/dd/yyyy hh:mm tt} in the Acutis report (+3 h)";
                             rowInfo.Fee = Math.Ceiling(v * 0.015m * 100m) / 100m;
                             reportData.LastDayRows.Add(rowInfo);
+                        }
+                        // The 901 report can list the same transaction twice (identical row incl. transaction id); the Acutis
+                        // Service Fee Report charges it once, so a repeated row is shown but not counted.
+                        if (rowInfo.Details.Length > 0 && !seenRows901.Add(rowInfo.Details))
+                        {
+                            rowInfo.Note = "Not counted: duplicate row in the 901 report (same transaction id)";
+                            rowInfo.Fee = Math.Ceiling(v * 0.015m * 100m) / 100m;
+                            await auditWriter.WriteLineAsync($"  901 row above is a duplicate of an earlier row (same transaction id) - not counted.");
+                            continue;
                         }
                         if (status != "New" && status != "Processing") continue;
                         if (!DateTime.TryParse(dateText, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out var txnDate)
@@ -2726,6 +2740,7 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     int idx = TakeReportLine(r.Fee);
                     if (idx < 0) auditOnly += r.Fee;
                     WriteLine(r.DateText, r.Amount, r.Fee, idx);
+                    ws.Cells[row - 1, 8].Value = r.Details;   // every cell of the 901 row (family, account, trans id ...)
                 }
 
                 for (int i = 0; i < setupCount; i++)

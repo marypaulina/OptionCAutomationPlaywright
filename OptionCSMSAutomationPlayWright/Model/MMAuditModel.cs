@@ -75,6 +75,8 @@
         public decimal Fee { get; set; }
         /// <summary>Set for a row that is dated inside the window by the 901 time but not in the Acutis report.</summary>
         public string Note { get; set; } = string.Empty;
+        /// <summary>Every cell of the 901 report row joined with " | " (family, account holder, transaction id ...).</summary>
+        public string Details { get; set; } = string.Empty;
     }
 
     // A Service Fee Report row (all its cells joined) and its Amount.
