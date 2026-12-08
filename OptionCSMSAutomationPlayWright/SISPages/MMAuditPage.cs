@@ -2354,6 +2354,10 @@ namespace OptionCSMSAutomationPlayWright.SISPages
                     // Date is inside the real last-day window below.
                     DateTime wideStart = lastDayStart;   // yesterday only, like the Service Fee Report
                     DateTime wideEnd = lastDayEnd;
+                    // Show Staff must be ticked for the 901 last-day filter too (Service Fee uses every row, staff included).
+                    // Tick it before the dates are typed: changing other controls afterwards can reset the dates.
+                    await EnsureShowStaffCheckedAsync();
+                    await auditWriter.WriteLineAsync($"Report 901 last-day filter: Show Staff checked = {(await StaffCheck.CountAsync() > 0 && await StaffCheck.First.IsCheckedAsync())}.");
                     await TypeDateAsync(TransStartDateFilter, wideStart);
                     if (endEditable)
                         await TypeDateAsync(endFilter, wideEnd);
