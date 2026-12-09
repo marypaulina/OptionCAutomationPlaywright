@@ -24,21 +24,24 @@ Scenario: 001_To generate the Daily MM audit report for all the MM schools and c
 		| 8958                             | 06/25/2026 |
 		| 7304                             | 07/01/2026 |
 		| 7296                             | 07/20/2026 |
+		| 7291                             | 07/01/2026 |
 ##MST @12.30 PM	
 		| 142                              | 05/22/2026 |
 ##PST @1.30 PM
 		| 5158                             | 06/25/2026 |
 		| 6142                             | 06/25/2026 |
 
-				
-
-		#| 16000      | 07/20/2026 |
-		#| 3340       | 07/20/2026 |		
+					
 		
 
 		#| 6142       | 06/25/2026 |
 		#| 8507       | 06/19/2026 |
-		#| 7285       | 07/20/2026 |			
+		#| 7285       | 07/20/2026 |		
+
+#| 2 | 3340 | Holy Rosary Regional Catholic | 07/20/2026| -EST -Settings
+#| 3 | 1126 | St. John Bosco Schools | 09/10/2026 | -EST -Settings
+#| 4 | 16000 | San Damiano College of the Trades |  07/20/2026 |-Central -Settings
+
 #----------------------------------------------------------------	
 ##EST @10.30 AM
 #		| 6904                             | 07/20/2026 |
@@ -55,13 +58,11 @@ Scenario: 001_To generate the Daily MM audit report for all the MM schools and c
 #		| 8298                             | 07/20/2026 |
 #		| 8400                             | 06/10/2026 |
 #		| 8507                             | 06/19/2026 |
-##CST @11.30 AM
-#		| 7291                             | 07/01/2026 |
-
-
+#		| 8518                             | 08/20/2026 |
+#		| 8462                             | 08/26/2026 |
 
 	
 	#6929,6904 - New yr  created (Verified on 08/28/2025)	
 	#8465, 4291 - New yr not created
 
-	#8188, 7301 -St. Bridget School - River Falls
+	#7301 -St. Bridget School - River Falls
