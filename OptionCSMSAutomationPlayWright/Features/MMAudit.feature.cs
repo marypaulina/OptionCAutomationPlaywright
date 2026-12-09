@@ -158,6 +158,9 @@ this.ScenarioInitialize(scenarioInfo);
                             "7296",
                             "07/20/2026"});
                 table3.AddRow(new string[] {
+                            "7291",
+                            "07/01/2026"});
+                table3.AddRow(new string[] {
                             "142",
                             "05/22/2026"});
                 table3.AddRow(new string[] {
