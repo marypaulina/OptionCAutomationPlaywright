@@ -114,7 +114,7 @@ this.ScenarioInitialize(scenarioInfo);
                 table2.AddRow(new string[] {
                             "https://acutis.optionc.com/",
                             "jclement@optionc.com",
-                            "viper@123"});
+                            "20261211"});
 #line 8
  testRunner.Given("Acutis User has successfully launched", ((string)(null)), table2, "Given ");
 #line hidden
@@ -169,7 +169,7 @@ this.ScenarioInitialize(scenarioInfo);
                 table3.AddRow(new string[] {
                             "6142",
                             "06/25/2026"});
-#line 11
+#line 12
  testRunner.And("Open all the MM schools and audit the fee details everyday", ((string)(null)), table3, "And ");
 #line hidden
             }
