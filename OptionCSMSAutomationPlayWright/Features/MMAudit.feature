@@ -7,7 +7,7 @@ This is to verify whether MM Transactions are happened without any fail by cross
 Scenario: 001_To generate the Daily MM audit report for all the MM schools and confirm the transactions are correct
 	Given Acutis User has successfully launched
 	| URL                         | Username             | Password |
-	| https://acutis.optionc.com/ | jclement@optionc.com | 20261211 |
+	| https://acutis.optionc.com/ | jclement@optionc.com | 20261212 |
 	#| viper@123 |
 	And Open all the MM schools and audit the fee details everyday	
 		| SchoolCode                       | StartDate  |

@@ -117,7 +117,7 @@ this.ScenarioInitialize(scenarioInfo);
                 table4.AddRow(new string[] {
                             "https://acutis.optionc.com/",
                             "jclement@optionc.com",
-                            "viper@123"});
+                            "20261212"});
 #line 11
  testRunner.Given("Acutis User has successfully launched", ((string)(null)), table4, "Given ");
 #line hidden
@@ -135,7 +135,7 @@ this.ScenarioInitialize(scenarioInfo);
                 TechTalk.SpecFlow.Table table5 = new TechTalk.SpecFlow.Table(new string[] {
                             "SchoolCode"});
                 table5.AddRow(new string[] {
-                            "8188"});
+                            "3340"});
 #line 20
  testRunner.And("Analyse the Service Fee gap of every mismatched school and of the schools listed " +
                         "below by running the 901 report and the accounts created in the last 24 hours an" +

@@ -6,8 +6,8 @@ Aging Days above 90 highlighted, and inserts the full screenshot in the "Aging R
 @Sprint_01 @Functional
 Scenario: 001_Capture the Aging Days report with Aging Days above 90 highlighted and add it to the audit workbook
 	Given Acutis User has successfully launched
-	| URL                         | Username             | Password  |
-	| https://acutis.optionc.com/ | jclement@optionc.com | viper@123 |
+	| URL                         | Username             | Password |
+	| https://acutis.optionc.com/ | jclement@optionc.com | 20261212 |
 	And Open the dynamic report "https://acutis.optionc.com/dynamic-report?Id=106"
 	When Display all the records using the paging option
 	And Sort the report by Aging Days from the largest to the smallest

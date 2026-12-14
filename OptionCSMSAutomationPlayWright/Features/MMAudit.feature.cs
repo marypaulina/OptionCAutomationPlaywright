@@ -114,7 +114,7 @@ this.ScenarioInitialize(scenarioInfo);
                 table2.AddRow(new string[] {
                             "https://acutis.optionc.com/",
                             "jclement@optionc.com",
-                            "20261211"});
+                            "20261212"});
 #line 8
  testRunner.Given("Acutis User has successfully launched", ((string)(null)), table2, "Given ");
 #line hidden
