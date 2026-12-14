@@ -200,12 +200,17 @@ namespace OptionCSMSAutomationPlayWright.SISPages
             Console.WriteLine("Service Fee Report tab opened.");
         }
 
-        /// <summary>Yesterday, or Friday to Sunday of the previous week when run on a Monday.</summary>
-        // Monday: Friday to Sunday. Any other day: yesterday only (relative to the 'today' passed in).
+        /// <summary>Yesterday. On a Monday: Friday to Sunday when it is the 1st, 3rd or 5th Monday of the month,
+        /// Saturday to Sunday when it is the 2nd or 4th Monday.</summary>
         public static (DateTime Start, DateTime End) GetServiceFeeDateRange(DateTime today)
-            => today.DayOfWeek == DayOfWeek.Monday
-                ? (today.AddDays(-3), today.AddDays(-1))
-                : (today.AddDays(-1), today.AddDays(-1));
+        {
+            if (today.DayOfWeek != DayOfWeek.Monday)
+                return (today.AddDays(-1), today.AddDays(-1));
+            int mondayOfMonth = (today.Day - 1) / 7 + 1;   // 1st, 2nd, 3rd ... Monday of the month
+            return mondayOfMonth % 2 == 1
+                ? (today.AddDays(-3), today.AddDays(-1))   // 1st, 3rd, 5th Monday: Friday to Sunday
+                : (today.AddDays(-2), today.AddDays(-1));  // 2nd, 4th Monday: Saturday to Sunday
+        }
 
         // Today's date in Indian time (IST), used only for the column K service fee calculation.
         public static DateTime GetIndianToday()
